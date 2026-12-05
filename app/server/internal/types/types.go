@@ -32,6 +32,49 @@ type LogStats struct {
 	TotalSizeFormatted string `json:"totalSizeFormatted"`
 }
 
+// GrepMatch 是全局内容搜索的单条命中（行号为 1 基，与 /api/log/content 的行序一致）。
+type GrepMatch struct {
+	Path        string `json:"path"`
+	DisplayPath string `json:"displayPath,omitempty"`
+	AppName     string `json:"appName,omitempty"`
+	Line        int    `json:"line"`
+	Text        string `json:"text"`
+}
+
+// GrepFileStat 是单个日志文件在本次搜索中的结果。
+type GrepFileStat struct {
+	Path          string `json:"path"`
+	DisplayPath   string `json:"displayPath,omitempty"`
+	AppName       string `json:"appName,omitempty"`
+	Size          int64  `json:"size"`
+	SizeFormatted string `json:"sizeFormatted"`
+	Matches       int    `json:"matches"`
+	// Truncated 表示该文件命中过多，已在单文件上限处截断。
+	Truncated bool `json:"truncated,omitempty"`
+	// Skipped 非空表示该文件未参与匹配（binary / permission / unreadable）。
+	Skipped string `json:"skipped,omitempty"`
+}
+
+// GrepResult 是全局内容搜索的响应。
+type GrepResult struct {
+	Matches      []GrepMatch    `json:"matches"`
+	Files        []GrepFileStat `json:"files"`
+	FilesScanned int            `json:"filesScanned"`
+	// FilesSkipped 是未能参与匹配的文件数（二进制/无权限/不可读）。
+	// 单独给出，避免「搜不到」与「没法搜」被混为一谈。
+	FilesSkipped int   `json:"filesSkipped"`
+	BytesScanned int64 `json:"bytesScanned"`
+	// TotalMatches 是截断前的真实命中数，用于告知用户"只展示了其中一部分"。
+	TotalMatches int `json:"totalMatches"`
+	SkippedLarge int `json:"skippedLarge"`
+	// Truncated 综合表示结果不完整（命中数/文件数/字节预算或超时任一项触顶）。
+	Truncated bool  `json:"truncated"`
+	OutOfTime bool  `json:"outOfTime"`
+	ElapsedMs int64 `json:"elapsedMs"`
+	// AppliedFilter 为 "sensitive" 时表示命中内容已过敏感信息脱敏。
+	AppliedFilter string `json:"appliedFilter,omitempty"`
+}
+
 // DirInfo represents information about a log directory.
 type DirInfo struct {
 	Path         string `json:"path"`

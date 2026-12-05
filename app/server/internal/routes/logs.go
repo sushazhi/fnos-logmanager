@@ -41,6 +41,8 @@ func RegisterLogRoutes(rg *gin.RouterGroup) {
 	rg.GET("/logs/list", middleware.ValidateToken, listLogsHandler)
 	rg.GET("/logs/large", middleware.ValidateToken, listLargeLogsHandler)
 	rg.GET("/logs/search", middleware.ValidateToken, searchLogsHandler)
+	// 全局内容搜索：跨文件按内容找行（/logs/search 只按文件名与大小找文件）。
+	rg.GET("/logs/grep", middleware.ValidateToken, middleware.APIRateLimit(20, 60000), grepLogsHandler)
 	rg.GET("/logs/stats", middleware.ValidateToken, getLogStatsHandler)
 
 	// Log file operations

@@ -49,6 +49,7 @@
       @refresh="refreshAll"
       @list-logs="listLogs"
       @show-search="showSearchModal = true"
+      @show-content-search="showContentSearch = true"
       @show-clean="showCleanModal = true"
       @show-uninstalled-clean="showUninstalledCleanModal = true"
       @backup="showBackupManage = true"
@@ -120,6 +121,12 @@
       @close="showSearchModal = false"
       @execute="searchLogs"
     />
+
+    <ContentSearchModal
+      v-if="showContentSearch"
+      @close="showContentSearch = false"
+      @open="handleOpenSearchHit"
+    />
     
     <SettingsModal 
       v-if="showSettings"
@@ -186,6 +193,7 @@ import CleanModal from './components/CleanModal.vue'
 import UninstalledCleanModal from './components/UninstalledCleanModal.vue'
 import BackupManageModal from './components/BackupManageModal.vue'
 import SearchModal from './components/SearchModal.vue'
+import ContentSearchModal from './components/ContentSearchModal.vue'
 import UpdateNotification from './components/UpdateNotification.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
@@ -247,6 +255,7 @@ const {
 } = useStore()
 
 const showSettings = ref(false)
+const showContentSearch = ref(false)
 const isCheckingAuth = ref(true)
 const confirmDialog = ref(null)
 const showAuditLog = ref(false)
@@ -283,6 +292,21 @@ async function handleOpenBookmark(bookmark) {
   // selectedDir / logList），避免后续在详情页内点击"清空"时无端刷新并弹出结果列表抽屉。
   selectedDir.value = null
   logList.value = []
+}
+
+/**
+ * 处理内容搜索的「打开命中」。
+ *
+ * 先关掉搜索面板再打开查看器（查看器是非阻塞浮层，叠着两层弹窗会互相遮挡），
+ * 并把关键词一起带过去：查看器会在文件内预填搜索、高亮全部命中并滚到第一处。
+ */
+async function handleOpenSearchHit(payload) {
+  if (!payload?.path) return
+  showContentSearch.value = false
+  // 与书签入口保持一致：清掉背景列表状态，避免查看器里点「清空」时又弹出列表抽屉。
+  selectedDir.value = null
+  logList.value = []
+  await viewLog(payload.path, 5000, payload.query || '', !!payload.regex)
 }
 
 async function handleDeleteBookmark(bookmark) {

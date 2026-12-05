@@ -15,6 +15,15 @@ export interface LogTab {
   truncated: boolean
   hasMore: boolean
   totalLines: number
+  /**
+   * 打开这个标签页时来自「内容搜索」的关键词。
+   *
+   * 查看器据此在文件内预填搜索并高亮：从全局搜索点进来的场景，用户真正想看的是
+   * 那一行附近的上下文，而不是文件末尾。切回该标签页时会重新应用。
+   */
+  initialSearch?: string
+  /** initialSearch 是否按正则解释（与内容搜索的模式保持一致）。 */
+  initialSearchRegex?: boolean
 }
 
 export const useLogsStore = defineStore('logs', () => {
@@ -32,6 +41,9 @@ export const useLogsStore = defineStore('logs', () => {
   const logTotalLines = ref(0)
   const logCurrentPath = ref('')
   const logIsDocker = ref(false)
+  // 当前标签页要预填的搜索词（来自内容搜索），空串表示没有。
+  const logInitialSearch = ref('')
+  const logInitialSearchRegex = ref(false)
 
   const logTabs = ref<LogTab[]>([])
   const activeTabId = ref<string>('')
@@ -105,10 +117,24 @@ export const useLogsStore = defineStore('logs', () => {
     }
   }
 
-  async function viewLog(path: string, maxLines: number = 5000): Promise<void> {
+  /**
+   * 打开一个日志文件。
+   *
+   * `initialSearch` 来自「内容搜索」：点击某条命中时传入关键词，查看器打开后
+   * 会在文件内预填这个搜索并高亮，让用户立刻看到那行附近的上下文。
+   * 已打开的标签页也会被更新（同一次搜索换了关键词也要重新高亮）。
+   */
+  async function viewLog(
+    path: string,
+    maxLines: number = 5000,
+    initialSearch: string = '',
+    initialSearchRegex: boolean = false
+  ): Promise<void> {
     const { setStatus } = useStatusStore()
     const existing = logTabs.value.find(t => t.filePath === path && !t.isDocker)
     if (existing) {
+      existing.initialSearch = initialSearch
+      existing.initialSearchRegex = initialSearchRegex
       activeTabId.value = existing.id
       syncFromActiveTab()
       showLogModal.value = true
@@ -134,7 +160,9 @@ export const useLogsStore = defineStore('logs', () => {
         isDocker: false,
         totalLines: data.totalLines || 0,
         truncated: data.truncated || false,
-        hasMore: data.hasMore || false
+        hasMore: data.hasMore || false,
+        initialSearch,
+        initialSearchRegex
       }
       addTab(tab)
       showLogModal.value = true
@@ -359,6 +387,8 @@ export const useLogsStore = defineStore('logs', () => {
     logTotalLines.value = tab.totalLines
     logTruncated.value = tab.truncated
     logHasMore.value = tab.hasMore
+    logInitialSearch.value = tab.initialSearch || ''
+    logInitialSearchRegex.value = tab.initialSearchRegex || false
   }
 
   function syncToTab(tabId: string): void {
@@ -371,6 +401,8 @@ export const useLogsStore = defineStore('logs', () => {
     tab.totalLines = logTotalLines.value
     tab.truncated = logTruncated.value
     tab.hasMore = logHasMore.value
+    tab.initialSearch = logInitialSearch.value
+    tab.initialSearchRegex = logInitialSearchRegex.value
   }
 
   async function exportLog(path: string, format: string = 'txt', isDocker: boolean = false): Promise<void> {
@@ -449,6 +481,8 @@ export const useLogsStore = defineStore('logs', () => {
     logTotalLines,
     logCurrentPath,
     logIsDocker,
+    logInitialSearch,
+    logInitialSearchRegex,
     logTabs,
     activeTabId,
     activeTab,

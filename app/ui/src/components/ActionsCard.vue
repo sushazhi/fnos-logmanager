@@ -13,6 +13,13 @@
         <button class="btn-primary" @click="$emit('showSearch')" title="按大小或名称查找日志文件">
           查找日志
         </button>
+        <button
+          class="btn-primary"
+          @click="$emit('showContentSearch')"
+          title="按内容跨文件搜索日志：一个关键字出现在哪些文件的哪些行，命中可直接跳到该文件并高亮"
+        >
+          内容搜索
+        </button>
         <button class="btn-primary" @click="$emit('listArchives')" title="查看压缩归档的日志文件">
           归档日志
         </button>
@@ -102,6 +109,7 @@ defineEmits<{
   refresh: []
   listLogs: []
   showSearch: []
+  showContentSearch: []
   showClean: []
   showAutoClean: []
   showUninstalledClean: []

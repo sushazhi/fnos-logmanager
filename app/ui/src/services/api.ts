@@ -765,4 +765,70 @@ export const mcpApi = {
   }) => api.put<MCPSaveResponse>('/api/mcp/config', config)
 }
 
+// ==================== 全局日志内容搜索 ====================
+
+/** 一条命中：文件、1 基行号与行内容。 */
+export interface GrepMatch {
+  path: string
+  displayPath?: string
+  appName?: string
+  line: number
+  text: string
+}
+
+/** 单个文件在本次搜索中的结果。 */
+export interface GrepFileStat {
+  path: string
+  displayPath?: string
+  appName?: string
+  size: number
+  sizeFormatted: string
+  matches: number
+  truncated?: boolean
+  skipped?: string
+}
+
+export interface GrepResult {
+  matches: GrepMatch[]
+  files: GrepFileStat[]
+  filesScanned: number
+  /** 未能参与匹配的文件数（二进制 / 无权限），与「没有命中」区分开。 */
+  filesSkipped: number
+  bytesScanned: number
+  /** 截断前的真实命中数。 */
+  totalMatches: number
+  skippedLarge: number
+  truncated: boolean
+  outOfTime: boolean
+  elapsedMs: number
+  /** "sensitive" 表示命中内容已过敏感信息脱敏。 */
+  appliedFilter?: string
+}
+
+export interface GrepQuery {
+  q: string
+  regex?: boolean
+  caseSensitive?: boolean
+  app?: string
+  maxMatches?: number
+}
+
+export const grepApi = {
+  /**
+   * 跨所有日志目录按内容搜索。
+   *
+   * 服务端有资源上限（文件数、扫描字节、超时），触顶会在响应里如实标记
+   * truncated / outOfTime，而不是假装「没有命中」。
+   */
+  search: (params: GrepQuery) => {
+    const qs = new URLSearchParams()
+    qs.set('q', params.q)
+    if (params.regex) qs.set('regex', 'true')
+    if (params.caseSensitive) qs.set('caseSensitive', 'true')
+    if (params.app) qs.set('app', params.app)
+    if (params.maxMatches) qs.set('maxMatches', String(params.maxMatches))
+    return api.get<GrepResult>(`/api/logs/grep?${qs.toString()}`)
+  }
+}
+
 export default api

@@ -41,6 +41,15 @@
   - 折叠状态自动记忆，刷新后保持（含单独折叠的组）
   - 搜索时自动展开命中分组，避免结果被折叠隐藏
 
+- **全局日志内容搜索**
+  - 跨所有日志目录按**内容**检索：一个关键字到底出现在哪些文件的哪些行（此前的搜索只按文件名/大小找文件，或只搜当前打开的那一个文件）
+  - 关键词 / 正则两种模式，默认忽略大小写，可按应用过滤，命中上限可选
+  - 结果按文件聚合（命中多的文件排前），每行给出行号与原文并高亮关键词
+  - 点击任一条命中即打开该文件，并在文件内预填同一关键词、高亮全部匹配、定位到第一处
+  - 命中行同样经过敏感信息脱敏，不会因为换了入口就漏出密码/token
+  - 三重预算兜底（文件数 / 扫描字节 / 超时）：真机 68MB 语料全量扫描约 3 秒；任一触顶都会在界面上如实标注「结果不完整」，而不是安静地返回空
+  - 二进制与不可读文件单独计数，避免把「搜不到」和「没法搜」混为一谈
+
 - **实时追踪** 
   - 类似 tail -f 的实时日志追踪
   - 原生 WebSocket 实时推送（统一网关模式）
@@ -235,6 +244,7 @@
 | 导出日志 | 点击"导出"按钮，选择 TXT/JSON/CSV 格式 |
 | 书签收藏 | 点击"书签"按钮收藏常用日志，书签栏快速访问 |
 | 搜索日志 | 支持关键词和正则模式搜索，自动高亮匹配 |
+| 内容搜索 | 跨所有日志目录按内容检索，命中可直接跳转并高亮 |
 | 日志分组 | 文件列表按应用分组，可折叠/展开，状态自动记忆 |
 | 删除日志 | 已卸载应用的日志会显示删除按钮 |
 | 清空日志 | 查看日志时可点击"清空"按钮 |
@@ -374,16 +384,20 @@ MCP_APP_NAME=fnos-logmanager  # 可选，展示给 Agent 的名称
 
 ```bash
 # 1) 编译构建器（只需一次，后续可复用）
-cd build && go build -o ../.local-build/buildtool .
+cd build && go build -buildvcs=false -o ../.local-build/buildtool .
 
-# 2) 指定版本号构建（推荐：版本号只走 -version，不改动版本文件）
-cd .. && ./.local-build/buildtool -version 0.8.1.4
+# 2) 按 manifest 版本出包（默认签名，需先导入开发者证书，见下文）
+cd .. && ./.local-build/buildtool
 
-# 省略 -version 则使用 manifest 中的版本号
-./.local-build/buildtool
+# 3) 临时本地调试版本：四段式会自动规范成 x.y.z-r
+./.local-build/buildtool -version 0.8.1.14      # 等价于 0.8.1-14
 
-# 跳过 Vue 构建（仅重新编译 Go 服务 + 打包）
+# 4) 没有证书、只想本机装一次：跳过签名（产物不能上架）
+./.local-build/buildtool -version 0.8.1.15 -nosign
+
+# 跳过 Vue 构建 / 跳过 Go 服务端编译（复用已有二进制）
 ./.local-build/buildtool -skip-vue
+./.local-build/buildtool -skip-server
 
 # 强制重新下载所有依赖
 ./.local-build/buildtool -force
@@ -394,14 +408,39 @@ cd .. && ./.local-build/buildtool -version 0.8.1.4
 
 Windows 下二进制为 `.local-build\buildtool.exe`，调用时替换路径分隔符即可。
 
-参数：`-version`/`-v`、`-force`/`-f`、`-skip-vue`、`-clean`。
+参数：`-version`/`-v`、`-force`/`-f`、`-skip-vue`、`-skip-server`、`-nosign`、`-clean`。
 
-> **关于版本号**：`-version` 只影响产物文件名（`logmanager-<version>.fpk`）和包内 `manifest` 的版本字段，**不会修改**项目根目录的 `manifest`。正式发版请先手动更新根 `manifest` 的版本 —— CI 用它决定发布版本，应用内更新检查的兜底路径也读它；`-version` 只适合临时本地构建。
+### 版本号规范
+
+`manifest` 里的 `version` 同时被 fnpack、CI 和应用内更新检查读取，必须是 **`x.y.z`** 或 **`x.y.z-r`**（`r` 为整数构建号），例如 `0.8.1-13`。
+
+- 老的四段式 `0.8.1.13` 会被 fnpack 1.3.x 直接拒绝；用 `-version 0.8.1.14` 传四段式时会自动换算成 `0.8.1-14`，本地不用改习惯。
+- 正式发布：先改 `manifest` 的 `version`（如 `0.8.1-13`），再打同名 tag `v0.8.1-13`；CI 会校验 tag 与 manifest 一致，不一致直接失败。
+- 本地反复调试：用 `-version <下一个构建号>` 让产物版本高于已装版本，文件名也带版本号便于区分；服务端没改动时加 `-skip-server` 省时间。
+- 应用内更新检查（`compareVersions`）按「数字段 + 构建号」比较：先比 `x.y.z`，再比 `r`。`r` 是构建号不是 SemVer 预发布号，所以 `4.1.4-2` 比 `4.1.4-1` 新，`4.1.4-1` 也比 `4.1.4` 新；历史四段式 `0.8.1.13` 与 `0.8.1-13` 视为同一版本，老装机（`0.8.1.12`）能正常收到 `0.8.1-13` 的更新。
+
+### 签名
+
+fnpack 1.3.4 起打包默认使用本机已导入的开发者证书，证书只需在构建机导入一次：
+
+```bash
+./fnpack cert import -key ./developer.key -crt ./developer.crt
+./fnpack cert status
+```
+
+私钥和证书**不要**放进仓库、不要打进 `.fpk`。CI 通过仓库 Secrets `FNPACK_KEY_B64`、`FNPACK_CERT_B64` 注入（两个 PEM 文件的 base64 单行文本），打 tag 时自动导入并签名；PR/分支构建自动走 `--nosign`，只供调试。
+
+Windows 上生成 base64：
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes('D:\path\to\developer.key'))
+[Convert]::ToBase64String([IO.File]::ReadAllBytes('D:\path\to\developer.crt'))
+```
 
 或使用 GitHub Actions（基于 tag 自动构建发布）：
 
 ```bash
-git tag v0.8.0
+git tag v0.8.1-13
 git push --tags
 ```
 

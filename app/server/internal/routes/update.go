@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -802,43 +803,87 @@ func updateStatusHandler(c *gin.Context) {
 
 // ---------- Utility Functions ----------
 
-func compareVersions(v1, v2 string) int {
-	parts1 := parseVersion(v1)
-	parts2 := parseVersion(v2)
+// parsedVersion 是解析后的版本号：base 为数字段，rev 为构建号。
+//
+// 约定 x.y.z-r 里的 r 是"构建号"而不是 SemVer 的预发布号：4.1.4-1 比 4.1.4 新。
+// 这与 fnOS 打包（fnpack 只认 x.y.z / x.y.z-r）和本项目"同一版本反复出包"的用法一致。
+// 历史四段式 x.y.z.r 的第四段同样是构建号，因此 0.8.1.13 与 0.8.1-13 视为同一版本。
+type parsedVersion struct {
+	base []int
+	rev  int
+}
 
-	maxLen := len(parts1)
-	if len(parts2) > maxLen {
-		maxLen = len(parts2)
+func parseVersion(v string) parsedVersion {
+	v = strings.TrimSpace(v)
+	v = strings.TrimLeft(v, "vV")
+
+	basePart, revPart := v, ""
+	if i := strings.IndexByte(v, '-'); i >= 0 {
+		basePart, revPart = v[:i], v[i+1:]
 	}
 
-	for i := 0; i < maxLen; i++ {
-		var num1, num2 int
-		if i < len(parts1) {
-			num1 = parts1[i]
+	var nums []int
+	for _, seg := range strings.Split(basePart, ".") {
+		nums = append(nums, leadingInt(seg))
+	}
+	rev := leadingInt(revPart)
+	// 历史四段式：x.y.z.r 的第四段是构建号，归一成 base+rev 才能和 x.y.z-r 互比。
+	if revPart == "" && len(nums) == 4 {
+		nums, rev = nums[:3], nums[3]
+	}
+	return parsedVersion{base: nums, rev: rev}
+}
+
+// leadingInt 取字符串开头的十进制数字，没有数字返回 0。
+// 用它而不是 fmt.Sscanf：后者在 "1-13" 这类段上会悄悄截断，旧实现正是因此丢掉构建号，
+// 导致 4.1.4-2 和 4.1.4-1 被当成同一个版本。
+func leadingInt(s string) int {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return 0
+	}
+	n, err := strconv.Atoi(s[:i])
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// compareVersions 返回 1 / 0 / -1，表示 v1 比 v2 新 / 相同 / 旧。
+// 先逐段比较 base（缺段补 0），再比较构建号。
+func compareVersions(v1, v2 string) int {
+	a, b := parseVersion(v1), parseVersion(v2)
+
+	n := len(a.base)
+	if len(b.base) > n {
+		n = len(b.base)
+	}
+	for i := 0; i < n; i++ {
+		x, y := 0, 0
+		if i < len(a.base) {
+			x = a.base[i]
 		}
-		if i < len(parts2) {
-			num2 = parts2[i]
+		if i < len(b.base) {
+			y = b.base[i]
 		}
-		if num1 > num2 {
+		if x > y {
 			return 1
 		}
-		if num1 < num2 {
+		if x < y {
 			return -1
 		}
 	}
-	return 0
-}
 
-func parseVersion(v string) []int {
-	v = strings.TrimLeft(v, "vV")
-	parts := strings.Split(v, ".")
-	nums := make([]int, 0, len(parts))
-	for _, p := range parts {
-		n := 0
-		fmt.Sscanf(p, "%d", &n)
-		nums = append(nums, n)
+	if a.rev > b.rev {
+		return 1
 	}
-	return nums
+	if a.rev < b.rev {
+		return -1
+	}
+	return 0
 }
 
 func isValidGitHubAsset(asset configAsset) bool {

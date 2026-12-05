@@ -145,6 +145,17 @@ func (ac *AutoCleanState) loadHistory() error {
 		return err
 	}
 
+	// 升级自愈：旧版本可能写下「单条 errors 达数千条、文件 2.4MB」的记录
+	// （见 autoclean_history.go 的成因说明）。加载时就压回预算，并在体积确实
+	// 变小时立刻回写，用户不必等到下一次清理执行才看到文件瘦下来。
+	sanitized := sanitizeLoadedHistory(history)
+	if compact, err := json.MarshalIndent(sanitized, "", "  "); err == nil && len(compact) < len(data) {
+		if err := writeFileAtomic(ac.historyFile, compact); err != nil {
+			slog.Warn("压缩自动清理历史失败", "error", err)
+		}
+	}
+	history = sanitized
+
 	ac.mu.Lock()
 	ac.history = history
 	ac.mu.Unlock()
@@ -153,14 +164,18 @@ func (ac *AutoCleanState) loadHistory() error {
 
 func (ac *AutoCleanState) saveHistory() error {
 	ac.mu.RLock()
-	history := ac.history
+	// 复制一份：裁剪会改切片头，不能和正在被追加的 ac.history 共享底层数组。
+	history := make([]CleanRunHistory, len(ac.history))
+	copy(history, ac.history)
 	ac.mu.RUnlock()
 
+	history = trimHistoryForSize(history, historyMaxFileBytes)
 	data, err := json.MarshalIndent(history, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(ac.historyFile, data, 0644)
+	// 原子写：历史文件每次执行规则都要全量重写，写到一半被读取会得到半个 JSON。
+	return writeFileAtomic(ac.historyFile, data)
 }
 
 // GetCleanRules returns all auto-clean rules.
@@ -794,8 +809,10 @@ func (ac *AutoCleanState) executeRuleAndRecord(rule *CleanRule) {
 		StartedAt:  startTime,
 		FinishedAt: finishTime,
 		Cleaned:    result.Cleaned,
-		Errors:     result.Errors,
-		Success:    err == nil,
+		// 落盘的错误列表既要人能看懂，也要有上限：一条规则失败几千个路径时
+		// 只保留样本 + 成因汇总（详见 autoclean_history.go）。
+		Errors:  collapseRunErrors(result.Errors),
+		Success: err == nil,
 	}
 
 	// Update the LIVE rule's last run (looked up by ID in the map). The rule

@@ -33,9 +33,30 @@ import (
 )
 
 const (
-	fnpackBase = "https://static2.fnnas.com/fnpack/fnpack-1.2.3"
-	fnpackVer  = "1.2.3"
+	fnpackBase = "https://static2.fnnas.com/fnpack/fnpack-1.3.4"
+	fnpackVer  = "1.3.4"
 )
+
+// fnpack 只接受 x.y.z 或 x.y.z-r 两种版本写法（r 为整数）。
+// 历史版本号是四段式（如 0.8.1.13），四段式会被 fnpack 直接拒绝，
+// 因此统一在构建入口做一次规范化：a.b.c.d => a.b.c-d。
+var (
+	versionRe  = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$`)
+	fourPartRe = regexp.MustCompile(`^([0-9]+\.[0-9]+\.[0-9]+)\.([0-9]+)$`)
+)
+
+// normalizeVersion 把版本号规范化为 fnpack 认可的形式，并给出明确报错。
+func normalizeVersion(v string) (string, error) {
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(strings.TrimPrefix(v, "v"), "V")
+	if m := fourPartRe.FindStringSubmatch(v); m != nil {
+		return m[1] + "-" + m[2], nil
+	}
+	if versionRe.MatchString(v) {
+		return v, nil
+	}
+	return "", fmt.Errorf("版本号 %q 不合规：fnpack 只接受 x.y.z 或 x.y.z-r（r 为整数）", v)
+}
 
 var (
 	projectDir string
@@ -265,9 +286,13 @@ func updateManifest() {
 
 // --- build steps ---
 
-func setupBuildDir() {
+func setupBuildDir(skipServer bool) {
 	log("[1/5] Setting up build directory...")
-	for _, d := range []string{"app/ui/assets", "app/ui/images", "app/server", "cmd", "config", "wizard"} {
+	dirty := []string{"app/ui/assets", "app/ui/images", "cmd", "config", "wizard"}
+	if !skipServer {
+		dirty = append(dirty, "app/server")
+	}
+	for _, d := range dirty {
 		_ = os.RemoveAll(filepath.Join(buildDir, d))
 	}
 	for _, d := range []string{"app/server", "app/ui", "cmd", "config", "wizard"} {
@@ -351,7 +376,7 @@ func buildServer() {
 	for _, a := range archs {
 		binaryPath := filepath.Join(serverDir, "logmanager-server-"+a.goarch)
 		log("  Cross-compiling for linux/" + a.goarch + " (" + a.label + ")...")
-		cmd := exec.Command("go", "build", "-o", binaryPath, "-ldflags=-s -w", "./cmd/server")
+		cmd := exec.Command("go", "build", "-buildvcs=false", "-o", binaryPath, "-ldflags=-s -w", "./cmd/server")
 		cmd.Dir = serverSrc
 		cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+a.goarch, "CGO_ENABLED=0")
 		out, err := cmd.CombinedOutput()
@@ -370,7 +395,7 @@ func buildServer() {
 	}
 }
 
-func buildPackage(force bool) {
+func buildPackage(force, noSign bool) {
 	log("[5/5] Building package...")
 	fnpackURL := fnpackBase + "-" + fnpackSuffix()
 	fnpackPath := filepath.Join(buildDir, filepath.Base(fnpackURL))
@@ -388,8 +413,20 @@ func buildPackage(force bool) {
 
 	fpkOut := filepath.Join(buildDir, "logmanager.fpk")
 	_ = os.Remove(fpkOut)
-	log("  Running fnpack build...")
-	if err := runCmd(buildDir, fnpackPath, "build", "."); err != nil {
+	if noSign {
+		log("  Running fnpack build --nosign (unsigned, local debugging only)...")
+	} else {
+		log("  Running fnpack build (signed with the imported developer certificate)...")
+	}
+	args := []string{"build", "."}
+	if noSign {
+		args = append(args, "--nosign")
+	}
+	if err := runCmd(buildDir, fnpackPath, args...); err != nil {
+		if !noSign {
+			log("  Hint: 签名需要已导入的开发者证书，先执行 fnpack cert import -key <key> -crt <crt>；")
+			log("        只想本地调试可加 -nosign 跳过签名。")
+		}
 		fatal(fmt.Errorf("fnpack build failed: %v", err))
 	}
 	if !fileExists(fpkOut) {
@@ -415,21 +452,36 @@ func main() {
 		fFlag       = flag.Bool("f", false, "强制重新下载所有依赖（-force 的短别名）")
 		skipVueFlag = flag.Bool("skip-vue", false, "跳过 Vue 前端构建")
 		cleanFlag   = flag.Bool("clean", false, "强制全量构建（忽略所有缓存）")
+		noSignFlag  = flag.Bool("nosign", false, "跳过签名（产出仅供本地调试，不能上架）")
+		skipServer  = flag.Bool("skip-server", false, "跳过 Go 服务端编译（复用 .local-build/app/server 中已有的二进制）")
 	)
 	flag.Parse()
 
 	projectDir = findProjectRoot()
 	buildDir = filepath.Join(projectDir, ".local-build")
 
-	appVersion = strings.TrimSpace(*versionFlag)
-	if appVersion == "" {
-		appVersion = strings.TrimSpace(*vFlag)
+	rawVersion := strings.TrimSpace(*versionFlag)
+	if rawVersion == "" {
+		rawVersion = strings.TrimSpace(*vFlag)
 	}
-	if appVersion == "" {
-		appVersion = readManifestVersion()
-		log("Using version from manifest: " + appVersion)
+	if rawVersion == "" {
+		rawVersion = readManifestVersion()
+		log("Using version from manifest: " + rawVersion)
 	} else {
-		log("Using version from parameter: " + appVersion)
+		log("Using version from parameter: " + rawVersion)
+	}
+	var err error
+	appVersion, err = normalizeVersion(rawVersion)
+	if err != nil {
+		fatal(err)
+	}
+	if appVersion != rawVersion {
+		log("Version normalized for fnpack: " + rawVersion + " -> " + appVersion)
+	}
+	if !*noSignFlag {
+		log("Signing enabled (fnpack build with the imported developer certificate)")
+	} else {
+		log("WARNING: -nosign => 无签名包，仅可本地调试，不能提交上架")
 	}
 	force := *forceFlag || *fFlag
 	log("Platform: " + platform())
@@ -439,9 +491,21 @@ func main() {
 	log("========================================")
 
 	loadVersions()
-	setupBuildDir()
+	setupBuildDir(*skipServer)
 	buildVue(*skipVueFlag, *forceFlag, *cleanFlag)
 	copyProjectFiles()
-	buildServer()
-	buildPackage(force)
+	if *skipServer {
+		log("[4/5] Skipping Go server build (reusing existing binaries)")
+		for _, arch := range []string{"amd64", "arm64"} {
+			p := filepath.Join(buildDir, "app", "server", "logmanager-server-"+arch)
+			if info, err := os.Stat(p); err != nil {
+				fatal(fmt.Errorf("跳过服务端编译，但缺少已有二进制 %s，请先完整构建一次", p))
+			} else {
+				log(fmt.Sprintf("  %s: %.2f MB", arch, float64(info.Size())/(1024*1024)))
+			}
+		}
+	} else {
+		buildServer()
+	}
+	buildPackage(force, *noSignFlag)
 }

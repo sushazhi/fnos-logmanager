@@ -416,6 +416,18 @@ const searchOptions = reactive({
   mode: 'keyword' as 'keyword' | 'regex'
 })
 
+// 从「内容搜索」点进来的标签页，会在 store 上带一个关键词：预填到文件内搜索框，
+// useLogSearch 随即高亮全部命中并滚到第一处，用户直接落在关心的那一行附近。
+// 监听而非只在挂载时读取，是因为切换标签页时也要重新应用。
+watch(
+  () => [logsStore.logInitialSearch, logsStore.logInitialSearchRegex] as const,
+  ([q, isRegex]) => {
+    searchOptions.mode = isRegex ? 'regex' : 'keyword'
+    searchQuery.value = q || ''
+  },
+  { immediate: true }
+)
+
 // 文件日志 WebSocket 流
 const logStream = useLogStream()
 // Docker 日志 WebSocket 流

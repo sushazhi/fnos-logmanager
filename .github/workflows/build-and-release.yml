@@ -29,6 +29,22 @@ jobs:
           echo "APP_VERSION=${APP_VERSION}" >> $GITHUB_ENV
           echo "APP_VERSION=${APP_VERSION}"
 
+      - name: Validate version format
+        run: |
+          # fnpack 1.3.x 只接受 x.y.z 或 x.y.z-r（r 为整数）
+          if ! echo "${APP_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$'; then
+            echo "ERROR: manifest version '${APP_VERSION}' 不合规，必须是 x.y.z 或 x.y.z-r"
+            exit 1
+          fi
+          # 打 tag 时要求 tag 与 manifest 版本严格一致，避免发出去的包版本与 tag 不符
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            if [ "v${APP_VERSION}" != "${GITHUB_REF_NAME}" ]; then
+              echo "ERROR: tag ${GITHUB_REF_NAME} 与 manifest 版本 v${APP_VERSION} 不一致"
+              exit 1
+            fi
+          fi
+          echo "Version ${APP_VERSION} OK"
+
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
@@ -82,7 +98,7 @@ jobs:
 
       - name: Download fnpack
         run: |
-          FNPACK_URL="https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-amd64"
+          FNPACK_URL="https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64"
           wget -q "$FNPACK_URL" -O fnpack
           if [ ! -s fnpack ]; then
             echo "ERROR: fnpack download failed or file is empty"
@@ -137,11 +153,38 @@ jobs:
           done
           echo "Server binaries copied"
 
+      - name: Import developer certificate
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          FNPACK_KEY_B64: ${{ secrets.FNPACK_KEY_B64 }}
+          FNPACK_CERT_B64: ${{ secrets.FNPACK_CERT_B64 }}
+        run: |
+          if [ -z "$FNPACK_KEY_B64" ] || [ -z "$FNPACK_CERT_B64" ]; then
+            echo "ERROR: 缺少 FNPACK_KEY_B64 / FNPACK_CERT_B64 secret，无法签名"
+            exit 1
+          fi
+          SIG_DIR="$RUNNER_TEMP/signing"
+          mkdir -p "$SIG_DIR"
+          printf '%s' "$FNPACK_KEY_B64" | base64 -d > "$SIG_DIR/developer.key"
+          printf '%s' "$FNPACK_CERT_B64" | base64 -d > "$SIG_DIR/developer.crt"
+          chmod 600 "$SIG_DIR/developer.key"
+          ./fnpack cert import -key "$SIG_DIR/developer.key" -crt "$SIG_DIR/developer.crt"
+          ./fnpack cert status
+
       - name: Create .fpk package
         run: |
           # Mirror build.ps1 [5/5]: run fnpack build
           cd build
-          ../fnpack build .
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            ../fnpack build .
+            if ! tar -tzf logmanager.fpk | grep -q 'META-INF/signature.json'; then
+              echo "ERROR: 产物没有签名段，拒绝发布"
+              exit 1
+            fi
+            echo "Signed package verified"
+          else
+            ../fnpack build --nosign .
+          fi
 
           if [ ! -f "logmanager.fpk" ]; then
             echo "ERROR: fnpack did not generate logmanager.fpk"
