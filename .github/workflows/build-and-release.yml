@@ -61,6 +61,11 @@ jobs:
           go test ./...
           go vet ./...
 
+      - name: Run Go race tests
+        run: |
+          cd app/server
+          go test -race ./internal/services ./internal/middleware
+
       - name: Build Vue frontend
         run: |
           cd app/ui
