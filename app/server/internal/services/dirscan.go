@@ -80,14 +80,16 @@ type dirScanCacheEntry struct {
 
 // dirScanInflight 表示一次正在进行的扫描，并发调用通过 done 等待并复用结果。
 type dirScanInflight struct {
-	done   chan struct{}
-	result *dirScanResult
+	done       chan struct{}
+	result     *dirScanResult
+	generation uint64
 }
 
 var (
 	dirScanMu      sync.Mutex
-	dirScanCache   = make(map[string]*dirScanCacheEntry)
-	dirScanRunning = make(map[string]*dirScanInflight)
+	dirScanCache      = make(map[string]*dirScanCacheEntry)
+	dirScanRunning    = make(map[string]*dirScanInflight)
+	dirScanGeneration uint64
 )
 
 // InvalidateDirScanCache 清空目录扫描缓存。
@@ -96,9 +98,8 @@ var (
 // 否则随后的 /api/dirs、/api/logs/stats 会在 TTL 内继续返回旧统计。
 func InvalidateDirScanCache() {
 	dirScanMu.Lock()
-	if len(dirScanCache) > 0 {
-		dirScanCache = make(map[string]*dirScanCacheEntry)
-	}
+	dirScanGeneration++
+	dirScanCache = make(map[string]*dirScanCacheEntry)
 	dirScanMu.Unlock()
 }
 
@@ -111,35 +112,63 @@ func ScanDirResult(dir string) *dirScanResult {
 		return &dirScanResult{}
 	}
 
-	dirScanMu.Lock()
-	if entry, ok := dirScanCache[normalized]; ok && time.Since(entry.at) < dirScanCacheTTL {
-		result := entry.result
+	for {
+		dirScanMu.Lock()
+		generation := dirScanGeneration
+		if entry, ok := dirScanCache[normalized]; ok && time.Since(entry.at) < dirScanCacheTTL {
+			result := entry.result
+			dirScanMu.Unlock()
+			return result
+		}
+		if running, ok := dirScanRunning[normalized]; ok && running.generation == generation {
+			dirScanMu.Unlock()
+			<-running.done
+
+			dirScanMu.Lock()
+			stillCurrent := generation == dirScanGeneration
+			result := running.result
+			dirScanMu.Unlock()
+			if stillCurrent {
+				return result
+			}
+			// An invalidation occurred while waiting. Retry against the new
+			// generation instead of returning a pre-invalidation snapshot.
+			continue
+		}
+
+		running := &dirScanInflight{
+			done:       make(chan struct{}),
+			generation: generation,
+		}
+		dirScanRunning[normalized] = running
 		dirScanMu.Unlock()
-		return result
-	}
-	if running, ok := dirScanRunning[normalized]; ok {
+
+		result := walkDirForLogs(normalized)
+
+		dirScanMu.Lock()
+		running.result = result
+		// A scan started before invalidation must neither repopulate the cache
+		// nor remove a newer scan registered for the same path.
+		if generation == dirScanGeneration && result.Err == nil {
+			dirScanCache[normalized] = &dirScanCacheEntry{result: result, at: time.Now()}
+		}
+		if dirScanRunning[normalized] == running {
+			delete(dirScanRunning, normalized)
+		}
 		dirScanMu.Unlock()
-		<-running.done
-		return running.result
+		close(running.done)
+
+		if generation == currentDirScanGeneration() {
+			return result
+		}
+		// The scan crossed an invalidation boundary; discard its result.
 	}
-	running := &dirScanInflight{done: make(chan struct{})}
-	dirScanRunning[normalized] = running
-	dirScanMu.Unlock()
+}
 
-	result := walkDirForLogs(normalized)
-
+func currentDirScanGeneration() uint64 {
 	dirScanMu.Lock()
-	running.result = result
-	// Never cache an incomplete scan: a transient permission/I/O failure must
-	// not turn a partial directory listing into a seemingly complete result.
-	if result.Err == nil {
-		dirScanCache[normalized] = &dirScanCacheEntry{result: result, at: time.Now()}
-	}
-	delete(dirScanRunning, normalized)
-	dirScanMu.Unlock()
-	close(running.done)
-
-	return result
+	defer dirScanMu.Unlock()
+	return dirScanGeneration
 }
 
 // walkDirForLogs 遍历一个目录，一次收集日志文件、归档文件、体积与大文件数量。
