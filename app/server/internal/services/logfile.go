@@ -746,7 +746,7 @@ func openUserLogParent(uid, filePath string) (int, string, error) {
 func openUserLogFile(uid, filePath string, flags int) (*os.File, int, string, error) {
 	parentFD, leaf, err := openUserLogParent(uid, filePath)
 	if err != nil { return nil, -1, "", err }
-	fd, err := unix.Openat(parentFD, leaf, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(parentFD, leaf, flags|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil { _ = unix.Close(parentFD); return nil, -1, "", err }
 	f := os.NewFile(uintptr(fd), filePath)
 	info, err := f.Stat()
