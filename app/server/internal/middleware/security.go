@@ -24,10 +24,49 @@ func SecurityHeaders(c *gin.Context) {
 	c.Header("X-Download-Options", "noopen")
 	c.Header("X-DNS-Prefetch-Control", "off")
 
-	// Never reflect the client-controlled Host header into CSP.
-	c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'")
+	// fnOS may embed the app through a different port on the same NAS host.
+	// Preserve that integration, but only emit a host after strict validation;
+	// never allow CSP directive injection through a malformed Host header.
+	frameAncestors := frameAncestorsForHost(c.Request.Host)
+	c.Header("Content-Security-Policy", fmt.Sprintf("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors %s; base-uri 'self'; form-action 'self'", frameAncestors))
 
 	c.Next()
+}
+
+// frameAncestorsForHost returns a same-host, any-port frame policy for fnOS
+// gateway embedding. Invalid or untrusted syntax falls back to same-origin only.
+func frameAncestorsForHost(requestHost string) string {
+	host := strings.TrimSpace(requestHost)
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		host = parsedHost
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	}
+
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.To4() == nil {
+			host = "[" + ip.String() + "]"
+		} else {
+			host = ip.String()
+		}
+	} else {
+		host = strings.TrimSuffix(strings.ToLower(host), ".")
+		if host == "" || len(host) > 253 {
+			return "'self'"
+		}
+		for _, label := range strings.Split(host, ".") {
+			if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+				return "'self'"
+			}
+			for _, r := range label {
+				if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+					return "'self'"
+				}
+			}
+		}
+	}
+
+	return "'self' http://" + host + ":* https://" + host + ":*"
 }
 
 // isHTTPSRequest trusts X-Forwarded-Proto only when the server is running
