@@ -216,6 +216,7 @@ func ServeLogStreamWS(w http.ResponseWriter, r *http.Request) {
 	defer heartbeatTicker.Stop()
 
 	client := &logStreamClient{ws: conn, cancel: make(chan struct{})}
+	logStreamClients.Store(conn, client)
 	defer cleanupLogStream(client)
 
 	// Message handler goroutine
@@ -317,8 +318,6 @@ func handleLogStreamMessage(conn *websocket.Conn, msg []byte, client *logStreamC
 		newTicker := time.NewTicker(time.Duration(pollInterval) * time.Millisecond)
 		pollC := newTicker.C
 
-		logStreamClients.Store(conn, client)
-
 		// FIX(bug 22): track the active ticker on the client so cleanup can
 		// stop it, instead of spawning a goroutine that leaks (the old
 		// goroutine waited on client.cancel which was never closed). Use a
@@ -337,7 +336,6 @@ func handleLogStreamMessage(conn *websocket.Conn, msg []byte, client *logStreamC
 
 	case "unsubscribe":
 		client.filePath = ""
-		logStreamClients.Delete(conn)
 		if client.pollTicker != nil {
 			client.pollTicker.Stop()
 			client.pollTicker = nil
@@ -555,6 +553,7 @@ func ServeDockerStreamWS(w http.ResponseWriter, r *http.Request) {
 	slog.Info("docker stream WebSocket client connected", "clientIP", clientIP)
 
 	client := &dockerStreamClient{ws: conn, cancel: make(chan struct{})}
+	dockerStreamClients.Store(conn, client)
 	defer cleanupDockerStream(client)
 	client.writeJSON(map[string]string{"type": wsTypeConnected})
 
@@ -662,8 +661,6 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 		client.processCancel = processCancel
 		client.processMu.Unlock()
 		client.container = message.Container
-		dockerStreamClients.Store(conn, client)
-
 		client.writeJSON(map[string]interface{}{
 			"type":      wsTypeSubscribed,
 			"container": message.Container,
@@ -730,7 +727,6 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 	case "unsubscribe":
 		stopDockerStreamProcess(client)
 		client.container = ""
-		dockerStreamClients.Delete(conn)
 		client.writeJSON(map[string]string{"type": wsTypeUnsubscribed})
 	}
 }
