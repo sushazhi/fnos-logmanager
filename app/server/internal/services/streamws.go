@@ -13,6 +13,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/sushazhi/fnos-logmanager/internal/config"
 	"github.com/sushazhi/fnos-logmanager/internal/utils"
+	"golang.org/x/sys/unix"
 )
 
 // WebSocket operation types (mirrors frontend protocol).
@@ -287,23 +288,19 @@ func handleLogStreamMessage(conn *websocket.Conn, msg []byte, client *logStreamC
 			return currentPollC
 		}
 
-		// Security check
-		if !utils.IsAllowedPath(message.FilePath, config.Get().LogDirs) {
-			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "Path not allowed"})
+		// Open through the same pinned-directory, O_NOFOLLOW helper used by
+		// ordinary log reads. A path check followed by os.Stat would leave a
+		// symlink-substitution window before the stream starts.
+		f, parentFD, _, err := openUserLogFile("", message.FilePath, unix.O_RDONLY)
+		if err != nil {
+			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "文件不可读或路径不允许"})
 			return currentPollC
 		}
-
-		// FIX(bug 24): capture the stat result and reuse it; the previous
-		// code re-ran os.Stat and ignored its error, leaving info possibly
-		// nil (nil-pointer panic on info.Size()). We only accept regular
-		// files.
-		info, err := os.Stat(message.FilePath)
-		if err != nil || !info.Mode().IsRegular() {
-			if os.IsNotExist(err) {
-				conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "File not found"})
-			} else {
-				conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "文件不可读"})
-			}
+		info, statErr := f.Stat()
+		_ = f.Close()
+		_ = unix.Close(parentFD)
+		if statErr != nil || !info.Mode().IsRegular() {
+			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "文件不可读"})
 			return currentPollC
 		}
 
@@ -351,17 +348,21 @@ func pollLogFile(client *logStreamClient) {
 		return
 	}
 
-	info, err := os.Stat(client.filePath)
+	f, parentFD, _, err := openUserLogFile("", client.filePath, unix.O_RDONLY)
 	if err != nil {
 		if os.IsNotExist(err) {
 			client.wsWriteJSON(map[string]interface{}{
 				"type":     wsTypeFileDeleted,
 				"filePath": client.filePath,
 			})
-			// FIX(bug 23): use the once-guarded stop() so a later poll (if the
-			// ticker still fires once more) cannot panic on double close.
 			client.stop()
 		}
+		return
+	}
+	defer f.Close()
+	defer unix.Close(parentFD)
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
 		return
 	}
 
@@ -391,13 +392,7 @@ func pollLogFile(client *logStreamClient) {
 		}
 
 		buf := make([]byte, readSize)
-		f, err := os.Open(client.filePath)
-		if err != nil {
-			return
-		}
-
 		n, err := f.ReadAt(buf, client.lastSize)
-		f.Close()
 		if n == 0 {
 			// Nothing read (e.g. file shrank between stat and open) — do not
 			// advance lastSize, just retry next poll.
