@@ -2,6 +2,7 @@ package services
 
 import (
 	"bufio"
+	"errors"
 	"bytes"
 	"context"
 	"fmt"
@@ -389,6 +390,9 @@ func ListLogFiles(dir string, limit int, uid string) ([]types.LogFile, error) {
 		if scan == nil {
 			continue
 		}
+		if scan.Err != nil {
+			return nil, scan.Err
+		}
 
 		// 一次遍历同时拿到日志与归档（归档仅在浏览具体目录时展示）。
 		files := scan.LogFiles
@@ -449,7 +453,7 @@ func ListArchiveFiles(limit int) ([]types.ArchiveFile, error) {
 
 		files, err := findFiles(normalizedDir, isArchiveFile, limit)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("扫描归档目录 %s 失败: %w", normalizedDir, err)
 		}
 
 		for _, file := range files {
@@ -477,6 +481,7 @@ func ListArchiveFiles(limit int) ([]types.ArchiveFile, error) {
 // ListLargeLogFiles lists log files above a size threshold.
 func ListLargeLogFiles(thresholdBytes int64, limit int) ([]types.LogFile, error) {
 	var results []types.LogFile
+	var scanErrors []error
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 
@@ -493,8 +498,11 @@ func ListLargeLogFiles(thresholdBytes int64, limit int) ([]types.LogFile, error)
 				return
 			}
 
-			files, err := findFiles(normalizedDir, isLogFile, limit*2)
+			files, err := findFiles(normalizedDir, isLogFile, findFilesHardCap)
 			if err != nil {
+				mu.Lock()
+				scanErrors = append(scanErrors, fmt.Errorf("扫描大文件目录 %s 失败: %w", normalizedDir, err))
+				mu.Unlock()
 				return
 			}
 
@@ -517,6 +525,9 @@ func ListLargeLogFiles(thresholdBytes int64, limit int) ([]types.LogFile, error)
 		}(dir)
 	}
 	wg.Wait()
+	if len(scanErrors) > 0 {
+		return nil, errors.Join(scanErrors...)
+	}
 
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].Size > results[j].Size
@@ -537,6 +548,7 @@ func SearchLogFilesByName(pattern string, limit int) ([]types.LogFile, error) {
 	}
 
 	var results []types.LogFile
+	var scanErrors []error
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 
@@ -555,8 +567,11 @@ func SearchLogFilesByName(pattern string, limit int) ([]types.LogFile, error) {
 
 			files, err := findFiles(normalizedDir, func(name string) bool {
 				return isLogFile(name) && re.MatchString(name)
-			}, limit)
+			}, findFilesHardCap)
 			if err != nil {
+				mu.Lock()
+				scanErrors = append(scanErrors, fmt.Errorf("搜索日志目录 %s 失败: %w", normalizedDir, err))
+				mu.Unlock()
 				return
 			}
 
@@ -580,6 +595,9 @@ func SearchLogFilesByName(pattern string, limit int) ([]types.LogFile, error) {
 		}(dir)
 	}
 	wg.Wait()
+	if len(scanErrors) > 0 {
+		return nil, errors.Join(scanErrors...)
+	}
 
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].Modified.After(results[j].Modified)
@@ -598,6 +616,9 @@ func GetLogStats() (types.LogStats, error) {
 	// 每个目录只遍历一次（并按 TTL 缓存），与 /api/dirs 共享同一次扫描，
 	// 避免首页两个接口并发触发时对同一棵树重复扫描。
 	for _, scan := range scanDirsParallel(config.Get().LogDirs) {
+		if scan.Err != nil {
+			return types.LogStats{}, scan.Err
+		}
 		stats.TotalLogs += len(scan.LogFiles)
 		stats.TotalSize += scan.LogSize
 		stats.LargeFiles += scan.LargeLogFiles
@@ -911,6 +932,9 @@ func GetDirsInfo() ([]types.DirInfo, error) {
 
 	results := make([]types.DirInfo, 0, len(dirs))
 	for i, dir := range dirs {
+		if scans[i].Err != nil {
+			return nil, scans[i].Err
+		}
 		results = append(results, dirInfoFromScan(dir, scans[i]))
 	}
 
@@ -970,6 +994,7 @@ func CleanUninstalledLogs() (types.CleanLogResult, error) {
 		installedSet[strings.ToLower(app)] = true
 	}
 
+	var filesToTrash []string
 	for _, dir := range config.Get().LogDirs {
 		normalizedDir := utils.SafePath(dir)
 		if normalizedDir == "" {
@@ -979,12 +1004,14 @@ func CleanUninstalledLogs() (types.CleanLogResult, error) {
 			continue
 		}
 
-		files, err := findFiles(normalizedDir, isLogFile, 50000)
+		files, err := findFiles(normalizedDir, isLogFile, findFilesHardCap)
 		if err != nil {
-			continue
+			return result, fmt.Errorf("扫描待清理目录 %s 失败，未执行清理: %w", normalizedDir, err)
 		}
+		filesToTrash = append(filesToTrash, files...)
+	}
 
-		for _, file := range files {
+	for _, file := range filesToTrash {
 			appName := extractAppNameFromPath(file)
 			if appName == "" || installedSet[strings.ToLower(appName)] || reservedAppDirs[appName] {
 				continue
