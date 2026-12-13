@@ -179,36 +179,33 @@ const findFilesHardCap = 100000
 func findFiles(dir string, filterFn func(string) bool, limit int) ([]string, error) {
 	var results []string
 
-	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			// Skip permission errors
-			if os.IsPermission(err) {
+	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			// Permission-denied subtrees are intentionally skipped; other errors
+			// must reach the caller so destructive operations can fail closed.
+			if os.IsPermission(walkErr) {
 				return nil
 			}
-			return err
+			return walkErr
 		}
-		// Skip symlinks to prevent traversal outside the allowed directory tree
-		if info.Mode()&os.ModeSymlink != 0 {
+		// WalkDir does not follow symlinks; skip them explicitly as well.
+		if entry.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		// Skip known non-log directories to avoid scanning package caches
-		if info.IsDir() && isIgnoredLogDir(info.Name()) {
+		if entry.IsDir() && isIgnoredLogDir(entry.Name()) {
 			return filepath.SkipDir
 		}
-		if !info.IsDir() && filterFn(info.Name()) {
+		if !entry.IsDir() && filterFn(entry.Name()) {
 			results = append(results, path)
-			// Hard safety cap: stop collecting once we exceed it. This is far
-			// above any real log count and only guards against unbounded memory
-			// from a pathological directory tree.
 			if len(results) >= findFilesHardCap {
-				return filepath.SkipDir
+				return fmt.Errorf("日志扫描超过安全上限 %d", findFilesHardCap)
 			}
 		}
 		return nil
 	})
 
 	if err != nil {
-		return results, nil
+		return results, err
 	}
 	return results, nil
 }
