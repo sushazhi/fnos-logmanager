@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sushazhi/fnos-logmanager/internal/config"
 )
 
 // buildCleanTree creates a directory tree aged 30 days (except recent.log)
@@ -506,5 +508,26 @@ func TestCleanEmptyItemsAbortsBeforeRemovingOnIncompleteScan(t *testing.T) {
 	}
 	if _, statErr := os.Stat(emptyPath); statErr != nil {
 		t.Fatalf("empty file must remain untouched after incomplete scan: %v", statErr)
+	}
+}
+
+func TestValidateCleanRuleDirsEnforcesConfiguredRoots(t *testing.T) {
+	root := t.TempDir()
+	allowed := filepath.Join(root, "logs")
+	outside := filepath.Join(root, "private")
+	if err := os.MkdirAll(allowed, 0755); err != nil { t.Fatal(err) }
+	if err := os.MkdirAll(outside, 0755); err != nil { t.Fatal(err) }
+	cfg := config.Get()
+	oldDirs := cfg.LogDirs
+	cfg.LogDirs = []string{allowed}
+	defer func() { cfg.LogDirs = oldDirs }()
+	if err := validateCleanRuleDirs([]string{filepath.Join(allowed, "app")}); err != nil {
+		t.Fatalf("child of configured log root should be allowed: %v", err)
+	}
+	if err := validateCleanRuleDirs([]string{outside}); err == nil {
+		t.Fatal("directory outside configured log roots must be rejected")
+	}
+	if err := validateCleanRuleDirs([]string{filepath.Join(allowed, "..", "private")}); err == nil {
+		t.Fatal("traversal outside configured log roots must be rejected")
 	}
 }
