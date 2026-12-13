@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sushazhi/fnos-logmanager/internal/config"
 	"github.com/sushazhi/fnos-logmanager/internal/types"
 )
@@ -294,5 +296,81 @@ func TestRestoreRejectsTruncatedGzipBeforeWriting(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(logDir, "must-not-exist.log")); !os.IsNotExist(err) {
 		t.Fatalf("corrupt archive must not create a destination file, stat err=%v", err)
+	}
+}
+
+func TestOpenRestoreParentRejectsSymlinkComponents(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if fd, _, err := openRestoreParent(filepath.Join(link, "escape.log"), []string{root}); err == nil {
+		_ = unix.Close(fd)
+		t.Fatal("restore parent traversal must reject symlink components")
+	}
+}
+
+func TestRestorePublicationStaysOnOpenedDirectoryAfterPathSwap(t *testing.T) {
+	root := t.TempDir()
+	logDir := filepath.Join(root, "logs")
+	outside := t.TempDir()
+	if err := os.Mkdir(logDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	fd, leaf, err := openRestoreParent(filepath.Join(logDir, "safe.log"), []string{logDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+
+	moved := filepath.Join(root, "logs-moved")
+	if err := os.Rename(logDir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, logDir); err != nil {
+		t.Fatal(err)
+	}
+
+	tmpName, tmp, err := createRestoreTemp(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tmp.WriteString("anchored"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tmp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Linkat(fd, tmpName, fd, leaf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Unlinkat(fd, tmpName, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(filepath.Join(outside, "safe.log")); !os.IsNotExist(err) {
+		t.Fatalf("path swap redirected restore outside allowed directory: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(moved, "safe.log"))
+	if err != nil || string(data) != "anchored" {
+		t.Fatalf("restore did not publish through the pinned directory descriptor: %q, %v", data, err)
+	}
+}
+
+func TestOpenBackupFileNoFollowRejectsSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(root, "outside.tar.gz")
+	link := filepath.Join(root, "backup.tar.gz")
+	if err := os.WriteFile(outside, []byte("not an archive"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if f, err := openBackupFileNoFollow(link); err == nil {
+		_ = f.Close()
+		t.Fatal("backup archive symlinks must be rejected")
 	}
 }
