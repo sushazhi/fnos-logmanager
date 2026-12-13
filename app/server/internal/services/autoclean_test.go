@@ -136,6 +136,10 @@ func TestCleanNameMatcherExplicitPattern(t *testing.T) {
 
 func TestExecuteCleanMatchesDeleteKeepsUserData(t *testing.T) {
 	root, _ := buildCleanTree(t)
+	cfg := config.Get()
+	oldDirs := cfg.LogDirs
+	cfg.LogDirs = []string{root}
+	defer func() { cfg.LogDirs = oldDirs }()
 
 	matchName, err := cleanNameMatcher("", "delete")
 	if err != nil {
@@ -164,6 +168,10 @@ func TestExecuteCleanMatchesDeleteKeepsUserData(t *testing.T) {
 
 func TestExecuteCleanMatchesTruncatePreservesArchives(t *testing.T) {
 	root, _ := buildCleanTree(t)
+	cfg := config.Get()
+	oldDirs := cfg.LogDirs
+	cfg.LogDirs = []string{root}
+	defer func() { cfg.LogDirs = oldDirs }()
 
 	matchName, err := cleanNameMatcher("", "truncate")
 	if err != nil {
@@ -198,6 +206,10 @@ func TestExecuteCleanMatchesTruncatePreservesArchives(t *testing.T) {
 
 func TestExecuteCleanMatchesMaxFilesCap(t *testing.T) {
 	root, _ := buildCleanTree(t)
+	cfg := config.Get()
+	oldDirs := cfg.LogDirs
+	cfg.LogDirs = []string{root}
+	defer func() { cfg.LogDirs = oldDirs }()
 
 	matchName, err := cleanNameMatcher("", "delete")
 	if err != nil {
