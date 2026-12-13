@@ -182,11 +182,8 @@ func findFiles(dir string, filterFn func(string) bool, limit int) ([]string, err
 
 	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			// Permission-denied subtrees are intentionally skipped; other errors
-			// must reach the caller so destructive operations can fail closed.
-			if os.IsPermission(walkErr) {
-				return nil
-			}
+			// Any unreadable subtree makes the inventory incomplete. In
+			// particular, destructive callers must never act on partial results.
 			return walkErr
 		}
 		// WalkDir does not follow symlinks; skip them explicitly as well.
