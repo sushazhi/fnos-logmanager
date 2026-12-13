@@ -651,7 +651,7 @@ func cleanEmptyItems(dirs []string, matchName func(string) bool, maxFiles int) (
 		if maxFiles > 0 && result.Cleaned >= maxFiles {
 			break
 		}
-		if err := os.Remove(path); err != nil {
+		if err := DeleteLogFile(path, ""); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", path, err.Error()))
 		} else {
 			result.Cleaned++
