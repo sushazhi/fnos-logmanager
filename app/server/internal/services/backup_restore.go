@@ -2,6 +2,8 @@ package services
 
 import (
 	"archive/tar"
+	"crypto/rand"
+	"encoding/hex"
 	"compress/gzip"
 	"fmt"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"github.com/sushazhi/fnos-logmanager/internal/config"
 	"github.com/sushazhi/fnos-logmanager/internal/types"
 	"github.com/sushazhi/fnos-logmanager/internal/utils"
+	"golang.org/x/sys/unix"
 )
 
 // restoreMaxMembers caps how many tar members are enumerated in one pass so a
@@ -117,16 +120,18 @@ func validateBackupArchive(safePath string, maxBytes int64) error {
 
 	tr := tar.NewReader(gz)
 	var totalBytes int64
-	for seen := 0; ; seen++ {
-		if seen >= restoreMaxMembers {
-			return fmt.Errorf("归档成员数超过上限 %d", restoreMaxMembers)
-		}
+	seen := 0
+	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return fmt.Errorf("读取归档失败: %w", err)
+		}
+		seen++
+		if seen > restoreMaxMembers {
+			return fmt.Errorf("归档成员数超过上限 %d", restoreMaxMembers)
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
@@ -325,32 +330,39 @@ func RestoreBackup(backupPath string, opts types.RestoreOptions) (*types.Restore
 			continue
 		}
 
-		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		// Keep a directory descriptor open from validation through publication.
+		// Every component is opened with O_NOFOLLOW, so replacing a checked
+		// parent with a symlink cannot redirect the restore outside this tree.
+		parentFD, leaf, err := openRestoreParent(target, cfg.LogDirs)
+		if err != nil {
 			result.Failed++
-			addDetail(target, "failed", "创建目录失败: "+err.Error())
+			addDetail(target, "failed", "安全打开目标目录失败: "+err.Error())
 			result.Errors = append(result.Errors, target+": "+err.Error())
 			continue
 		}
-		// Write beside the destination and publish only after a complete copy.
-		// This prevents a crash or truncated archive from leaving a partial log.
-		tmp, err := os.CreateTemp(filepath.Dir(target), ".logmanager-restore-*")
+
+		tmpName, tmp, err := createRestoreTemp(parentFD)
 		if err != nil {
+			_ = unix.Close(parentFD)
 			result.Failed++
 			addDetail(target, "failed", "创建临时文件失败: "+err.Error())
 			result.Errors = append(result.Errors, target+": "+err.Error())
 			continue
 		}
-		tmpName := tmp.Name()
 		copyErr := func() error {
 			if err := tmp.Chmod(0644); err != nil {
 				return err
 			}
 			_, err := io.CopyN(tmp, tr, hdr.Size)
-			return err
+			if err != nil {
+				return err
+			}
+			return tmp.Sync()
 		}()
 		closeErr := tmp.Close()
 		if copyErr != nil || closeErr != nil {
-			_ = os.Remove(tmpName)
+			_ = unix.Unlinkat(parentFD, tmpName, 0)
+			_ = unix.Close(parentFD)
 			result.Failed++
 			msg := "写入失败"
 			if copyErr != nil {
@@ -364,15 +376,13 @@ func RestoreBackup(backupPath string, opts types.RestoreOptions) (*types.Restore
 		}
 
 		if opts.Overwrite {
-			err = os.Rename(tmpName, target)
+			err = unix.Renameat(parentFD, tmpName, parentFD, leaf)
 		} else {
-			// Link is atomic and fails if another process created the target
-			// after the earlier existence check.
-			err = os.Link(tmpName, target)
-			_ = os.Remove(tmpName)
+			err = unix.Linkat(parentFD, tmpName, parentFD, leaf, 0)
+			_ = unix.Unlinkat(parentFD, tmpName, 0)
 		}
+		_ = unix.Close(parentFD)
 		if err != nil {
-			_ = os.Remove(tmpName)
 			result.Failed++
 			addDetail(target, "failed", "发布恢复文件失败: "+err.Error())
 			result.Errors = append(result.Errors, target+": "+err.Error())
@@ -384,6 +394,75 @@ func RestoreBackup(backupPath string, opts types.RestoreOptions) (*types.Restore
 	}
 
 	return result, nil
+}
+
+// openRestoreDir walks an absolute path from / using directory descriptors.
+// O_NOFOLLOW on every component rejects symlink swaps at each level.
+func openRestoreDir(path string, create bool) (int, error) {
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		return -1, fmt.Errorf("目标目录必须是绝对路径")
+	}
+	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(clean, "/"), "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		next, openErr := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if openErr == unix.ENOENT && create {
+			if mkErr := unix.Mkdirat(fd, part, 0755); mkErr != nil && mkErr != unix.EEXIST {
+				_ = unix.Close(fd)
+				return -1, mkErr
+			}
+			next, openErr = unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		}
+		if openErr != nil {
+			_ = unix.Close(fd)
+			return -1, openErr
+		}
+		_ = unix.Close(fd)
+		fd = next
+	}
+	return fd, nil
+}
+
+func openRestoreParent(target string, allowedDirs []string) (int, string, error) {
+	cleanTarget := filepath.Clean(target)
+	for _, allowed := range allowedDirs {
+		root := filepath.Clean(allowed)
+		rel, err := filepath.Rel(root, cleanTarget)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		fd, err := openRestoreDir(filepath.Dir(cleanTarget), true)
+		if err != nil {
+			return -1, "", err
+		}
+		return fd, filepath.Base(cleanTarget), nil
+	}
+	return -1, "", fmt.Errorf("目标不在允许目录内")
+}
+
+func createRestoreTemp(parentFD int) (string, *os.File, error) {
+	for attempt := 0; attempt < 10; attempt++ {
+		var random [12]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return "", nil, err
+		}
+		name := ".logmanager-restore-" + hex.EncodeToString(random[:])
+		fd, err := unix.Openat(parentFD, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+		if err == unix.EEXIST {
+			continue
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		return name, os.NewFile(uintptr(fd), name), nil
+	}
+	return "", nil, fmt.Errorf("无法分配唯一临时文件名")
 }
 
 func fileExists(path string) bool {
