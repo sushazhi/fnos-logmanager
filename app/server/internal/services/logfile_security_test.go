@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/sushazhi/fnos-logmanager/internal/config"
+	"github.com/sushazhi/fnos-logmanager/internal/types"
 	"golang.org/x/sys/unix"
 )
 
@@ -94,5 +95,38 @@ func TestDeleteLogFileRejectsSymlink(t *testing.T) {
 	}
 	if string(got) != "must survive" {
 		t.Fatalf("symlink target was modified: %q", got)
+	}
+}
+
+
+func TestReadLogFileClampsNegativeOffset(t *testing.T) {
+	root := t.TempDir()
+	logDir := filepath.Join(root, "logs")
+	if err := os.Mkdir(logDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Get()
+	oldDirs := cfg.LogDirs
+	cfg.LogDirs = []string{logDir}
+	defer func() { cfg.LogDirs = oldDirs }()
+
+	logPath := filepath.Join(logDir, "offset.log")
+	if err := os.WriteFile(logPath, []byte("first\\nsecond\\nthird\\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	options := types.ReadLogOptions{Offset: -1, MaxLines: 1}
+	got, err := ReadLogFile(logPath, options, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Content != "first" {
+		t.Fatalf("negative offset should clamp to zero, got %q", got.Content)
+	}
+	got, err = ReadLogFileAt(logPath, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Content != "first" {
+		t.Fatalf("ReadLogFileAt negative offset should clamp to zero, got %q", got.Content)
 	}
 }
