@@ -15,7 +15,12 @@ import (
 // SecurityHeaders adds security-related HTTP headers.
 func SecurityHeaders(c *gin.Context) {
 	c.Header("X-Content-Type-Options", "nosniff")
-	c.Header("X-Frame-Options", "SAMEORIGIN")
+	// X-Frame-Options cannot express same-host/different-port embedding.
+	// In fnOS gateway mode CSP frame-ancestors is the authoritative policy;
+	// standalone mode keeps the legacy SAMEORIGIN protection.
+	if !config.IsGatewayMode() {
+		c.Header("X-Frame-Options", "SAMEORIGIN")
+	}
 	// HSTS is only meaningful on HTTPS responses.
 	if isHTTPSRequest(c.Request, config.IsGatewayMode()) {
 		c.Header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
