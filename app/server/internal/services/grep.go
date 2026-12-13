@@ -98,16 +98,24 @@ type grepFileAgg struct {
 // 当它给出空集时退回 findFiles：忽略规则（node_modules/venv/...）与符号链接
 // 处理完全一致，只是没有缓存。这一步专为「开发机/测试环境里 SafePath 恒为空」
 // 兜底，避免功能静默失效；真机走不到这个分支。
-func scanLogFilesForGrep(dir string) []string {
-	if scan := ScanDirResult(dir); scan != nil && len(scan.LogFiles) > 0 {
-		return scan.LogFiles
+func scanLogFilesForGrep(dir string) ([]string, error) {
+	if scan := ScanDirResult(dir); scan != nil {
+		if scan.Err != nil {
+			return nil, scan.Err
+		}
+		if len(scan.LogFiles) > 0 {
+			return scan.LogFiles, nil
+		}
 	}
-	files, _ := findFiles(dir, isLogFile, findFilesHardCap)
-	return files
+	files, err := findFiles(dir, isLogFile, findFilesHardCap)
+	if err != nil {
+		return nil, fmt.Errorf("扫描内容搜索目录 %s 失败: %w", dir, err)
+	}
+	return files, nil
 }
 
 // collectGrepCandidates 枚举参与内容搜索的语料文件。
-func collectGrepCandidates(req *GrepRequest, uid string) []grepCandidate {
+func collectGrepCandidates(req *GrepRequest, uid string) ([]grepCandidate, error) {
 	appFilter := strings.ToLower(strings.TrimSpace(req.App))
 
 	var candidates []grepCandidate
@@ -139,7 +147,11 @@ func collectGrepCandidates(req *GrepRequest, uid string) []grepCandidate {
 			continue
 		}
 
-		for _, p := range scanLogFilesForGrep(dir) {
+		files, err := scanLogFilesForGrep(normalized)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range files {
 			if seen[p] {
 				continue
 			}
@@ -169,7 +181,7 @@ func collectGrepCandidates(req *GrepRequest, uid string) []grepCandidate {
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return candidates[i].modTime.After(candidates[j].modTime)
 	})
-	return candidates
+	return candidates, nil
 }
 
 // buildGrepMatcher 构造行匹配函数。
@@ -317,7 +329,10 @@ func GrepLogs(ctx context.Context, req *GrepRequest, uid string) (*types.GrepRes
 		return nil, err
 	}
 
-	candidates := collectGrepCandidates(req, uid)
+	candidates, err := collectGrepCandidates(req, uid)
+	if err != nil {
+		return nil, err
+	}
 
 	// 单文件超大：跳过并计数，而不是悄悄不搜。
 	eligible := make([]grepCandidate, 0, len(candidates))
