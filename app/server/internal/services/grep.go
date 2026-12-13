@@ -18,6 +18,7 @@ import (
 	"github.com/sushazhi/fnos-logmanager/internal/config"
 	"github.com/sushazhi/fnos-logmanager/internal/types"
 	"github.com/sushazhi/fnos-logmanager/internal/utils"
+	"golang.org/x/sys/unix"
 )
 
 // 全局日志内容搜索。
@@ -248,13 +249,13 @@ func bytesIndexByte(b []byte, c byte) int {
 // bufio.Scanner 有 1MiB 硬行上限，超长行会让后续内容被静默丢弃。
 // 返回 (聚合结果, 是否因超时/取消中断)。命名返回值配合 defer，
 // 保证任何一条 return 路径上 stat.Matches 都与已收集的 matches 数一致。
-func grepOneFile(ctx context.Context, cf grepCandidate, matcher func(string) bool, maxPerFile int) (agg grepFileAgg, interrupted bool) {
+func grepOneFile(ctx context.Context, cf grepCandidate, matcher func(string) bool, maxPerFile int, uid string) (agg grepFileAgg, interrupted bool) {
 	agg.stat = types.GrepFileStat{
 		Path: cf.path, AppName: cf.app, Size: cf.size,
 		SizeFormatted: utils.FormatBytes(cf.size),
 	}
 
-	f, err := os.Open(cf.path)
+	f, parentFD, _, err := openUserLogFile(uid, cf.path, unix.O_RDONLY)
 	if err != nil {
 		if os.IsPermission(err) {
 			agg.stat.Skipped = "permission"
@@ -264,6 +265,7 @@ func grepOneFile(ctx context.Context, cf grepCandidate, matcher func(string) boo
 		return agg, false
 	}
 	defer f.Close()
+	defer unix.Close(parentFD)
 
 	// 无论正常读完、读到错误还是中途被打断，命中数都要与已收集的 matches 一致。
 	defer func() { agg.stat.Matches = len(agg.matches) }()
@@ -427,7 +429,7 @@ func GrepLogs(ctx context.Context, req *GrepRequest, uid string) (*types.GrepRes
 					continue
 				}
 
-				agg, interrupted := grepOneFile(ctx, cf, matcher, perFileCap)
+				agg, interrupted := grepOneFile(ctx, cf, matcher, perFileCap, uid)
 
 				mu.Lock()
 				filesChecked++
