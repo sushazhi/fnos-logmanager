@@ -10,7 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestSecurityHeadersDoNotReflectHost(t *testing.T) {
+func TestSecurityHeadersDoNotTrustRequestHost(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.Use(SecurityHeaders)
@@ -22,8 +22,8 @@ func TestSecurityHeadersDoNotReflectHost(t *testing.T) {
 	router.ServeHTTP(w, req)
 
 	csp := w.Header().Get("Content-Security-Policy")
-	if !strings.Contains(csp, "frame-ancestors 'self' http://attacker.example:* https://attacker.example:*") {
-		t.Fatalf("expected validated same-host cross-port frame policy, got %q", csp)
+	if !strings.Contains(csp, "frame-ancestors 'self'") || strings.Contains(csp, "attacker.example") {
+		t.Fatalf("request Host must not become a trusted frame ancestor, got %q", csp)
 	}
 	if strings.Contains(csp, "; frame-src") {
 		t.Fatalf("Host must not inject additional CSP directives: %q", csp)
@@ -49,18 +49,20 @@ func TestSecurityHeadersSetHSTSForTLS(t *testing.T) {
 	}
 }
 
-func TestFrameAncestorsForHostRejectsMalformedHost(t *testing.T) {
-	got := frameAncestorsForHost("nas.example; frame-src *")
-	if got != "'self'" {
-		t.Fatalf("malformed Host must fall back to same-origin, got %q", got)
+func TestFrameAncestorsForHostsRequiresExplicitGatewayAllowlist(t *testing.T) {
+	if got := frameAncestorsForHosts("nas.example", false); got != "'self'" {
+		t.Fatalf("standalone mode must not enable cross-origin embedding, got %q", got)
+	}
+	if got := frameAncestorsForHosts("", true); got != "'self'" {
+		t.Fatalf("empty gateway allowlist must fall back to same-origin, got %q", got)
 	}
 }
 
-func TestFrameAncestorsForHostSupportsIPv6(t *testing.T) {
-	got := frameAncestorsForHost("[2001:db8::1]:5666")
-	want := "'self' http://[2001:db8::1]:* https://[2001:db8::1]:*"
+func TestFrameAncestorsForHostsValidatesAndSortsAllowlist(t *testing.T) {
+	got := frameAncestorsForHosts(" nas.example, [2001:db8::1],evil.example; frame-src *,,nas.example ", true)
+	want := "'self' http://[2001:db8::1]:* https://[2001:db8::1]:* http://nas.example:* https://nas.example:*"
 	if got != want {
-		t.Fatalf("unexpected IPv6 frame policy: got %q want %q", got, want)
+		t.Fatalf("unexpected frame policy: got %q want %q", got, want)
 	}
 }
 
