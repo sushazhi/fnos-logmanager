@@ -18,9 +18,7 @@ func SecurityHeaders(c *gin.Context) {
 	// X-Frame-Options cannot express same-host/different-port embedding.
 	// In fnOS gateway mode CSP frame-ancestors is the authoritative policy;
 	// standalone mode keeps the legacy SAMEORIGIN protection.
-	if !config.IsGatewayMode() {
-		c.Header("X-Frame-Options", "SAMEORIGIN")
-	}
+	setFrameOptions(c.Writer.Header(), config.IsGatewayMode())
 	// HSTS is only meaningful on HTTPS responses.
 	if isHTTPSRequest(c.Request, config.IsGatewayMode()) {
 		c.Header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
@@ -73,6 +71,18 @@ func frameAncestorsForHost(requestHost string) string {
 
 	return "'self' http://" + host + ":* https://" + host + ":*"
 }
+
+
+ // setFrameOptions keeps the legacy header in standalone mode. In gateway mode,
+ // CSP frame-ancestors is required because SAMEORIGIN also blocks same-host
+ // embedding through a different port.
+ func setFrameOptions(headers http.Header, gatewayMode bool) {
+ 	if gatewayMode {
+ 		headers.Del("X-Frame-Options")
+ 		return
+ 	}
+ 	headers.Set("X-Frame-Options", "SAMEORIGIN")
+ }
 
 // isHTTPSRequest trusts X-Forwarded-Proto only when the server is running
 // behind the fnOS gateway over its configured gateway socket. In standalone
