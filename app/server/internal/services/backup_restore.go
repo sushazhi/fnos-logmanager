@@ -99,6 +99,54 @@ func safeRestoreTarget(target string, allowedDirs []string) bool {
 	return utils.IsAllowedPath(target, allowedDirs)
 }
 
+// validateBackupArchive performs a complete first pass before preview or restore.
+// tar.Reader may stop at the end-of-archive blocks before gzip.Reader reaches its
+// trailer, so draining the gzip stream is required to verify CRC and size fields.
+func validateBackupArchive(safePath string, maxBytes int64) error {
+	f, err := os.Open(safePath)
+	if err != nil {
+		return fmt.Errorf("打开备份文件失败: %w", err)
+	}
+	defer f.Close()
+
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("备份文件不是有效的 gzip 归档")
+	}
+	defer gz.Close()
+
+	tr := tar.NewReader(gz)
+	var totalBytes int64
+	for seen := 0; ; seen++ {
+		if seen >= restoreMaxMembers {
+			return fmt.Errorf("归档成员数超过上限 %d", restoreMaxMembers)
+		}
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("读取归档失败: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		if hdr.Size < 0 || hdr.Size > maxBytes-totalBytes {
+			return fmt.Errorf("恢复内容超过大小限制")
+		}
+		totalBytes += hdr.Size
+		if _, err := io.CopyN(io.Discard, tr, hdr.Size); err != nil {
+			return fmt.Errorf("读取归档成员 %s 失败: %w", hdr.Name, err)
+		}
+	}
+
+	// Force gzip.Reader to consume its trailer and verify the checksum.
+	if _, err := io.Copy(io.Discard, gz); err != nil {
+		return fmt.Errorf("备份归档完整性校验失败: %w", err)
+	}
+	return nil
+}
+
 func openBackupArchive(safePath string) (*tar.Reader, *os.File, error) {
 	f, err := os.Open(safePath)
 	if err != nil {
@@ -121,6 +169,13 @@ func PreviewBackup(backupPath string, maxEntries int) (*types.BackupPreview, err
 	}
 
 	cfg := config.Get()
+	maxTotal := cfg.Backup.MaxTotalBytes
+	if maxTotal <= 0 {
+		maxTotal = 2 * 1024 * 1024 * 1024
+	}
+	if err := validateBackupArchive(safePath, maxTotal); err != nil {
+		return nil, err
+	}
 	tr, f, err := openBackupArchive(safePath)
 	if err != nil {
 		return nil, err
@@ -201,6 +256,9 @@ func RestoreBackup(backupPath string, opts types.RestoreOptions) (*types.Restore
 	maxTotal := cfg.Backup.MaxTotalBytes
 	if maxTotal <= 0 {
 		maxTotal = 2 * 1024 * 1024 * 1024
+	}
+	if err := validateBackupArchive(safePath, maxTotal); err != nil {
+		return nil, err
 	}
 
 	tr, f, err := openBackupArchive(safePath)
