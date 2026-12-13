@@ -20,7 +20,13 @@ import (
 
 // restoreMaxMembers caps how many tar members are enumerated in one pass so a
 // pathological archive cannot pin the server in an endless scan.
-const restoreMaxMembers = 20000
+const (
+	restoreMaxMembers = 20000
+	// Tar headers and extended metadata add bytes beyond the extracted payload.
+	// Bound the private snapshot too, so a huge compressed/trailing input cannot
+	// exhaust the host's temporary filesystem before the expanded-size check.
+	restoreMaxArchiveOverhead int64 = 64 * 1024 * 1024
+)
 
 // restoreMu serializes restore operations: two concurrent restores writing the
 // same targets would interleave half-written files.
@@ -136,6 +142,19 @@ func openValidatedBackupArchive(safePath string, maxBytes int64) (*tar.Reader, *
 	info, err := src.Stat()
 	if err != nil { return nil, nil, err }
 	if !info.Mode().IsRegular() { return nil, nil, fmt.Errorf("备份路径必须是普通文件") }
+	if maxBytes < 0 {
+		return nil, nil, fmt.Errorf("无效的备份大小限制")
+	}
+	maxArchiveBytes := maxBytes
+	maxInt64 := int64(^uint64(0) >> 1)
+	if maxArchiveBytes > maxInt64-restoreMaxArchiveOverhead {
+		maxArchiveBytes = maxInt64
+	} else {
+		maxArchiveBytes += restoreMaxArchiveOverhead
+	}
+	if info.Size() > maxArchiveBytes {
+		return nil, nil, fmt.Errorf("备份文件超过归档大小限制")
+	}
 	snapshot, err := os.CreateTemp("", "logmanager-backup-snapshot-")
 	if err != nil { return nil, nil, fmt.Errorf("创建备份快照失败: %w", err) }
 	snapshotPath := snapshot.Name()
@@ -143,7 +162,15 @@ func openValidatedBackupArchive(safePath string, maxBytes int64) (*tar.Reader, *
 	ok := false
 	defer func() { if !ok { _ = snapshot.Close() } }()
 	if err := snapshot.Chmod(0600); err != nil { return nil, nil, err }
-	if _, err := io.Copy(snapshot, src); err != nil { return nil, nil, fmt.Errorf("创建备份快照失败: %w", err) }
+	copyLimit := maxArchiveBytes
+	if copyLimit < maxInt64 {
+		copyLimit++ // Detect growth after Stat without permitting an unbounded copy.
+	}
+	copied, err := io.Copy(snapshot, io.LimitReader(src, copyLimit))
+	if err != nil { return nil, nil, fmt.Errorf("创建备份快照失败: %w", err) }
+	if copied > maxArchiveBytes {
+		return nil, nil, fmt.Errorf("备份文件超过归档大小限制")
+	}
 	if err := snapshot.Sync(); err != nil { return nil, nil, err }
 	if err := validateBackupReader(snapshot, maxBytes); err != nil { return nil, nil, err }
 	if _, err := snapshot.Seek(0, io.SeekStart); err != nil { return nil, nil, err }
