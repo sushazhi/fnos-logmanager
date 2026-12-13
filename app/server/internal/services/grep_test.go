@@ -303,3 +303,26 @@ func TestReserveGrepBytesEnforcesConcurrentBudget(t *testing.T) {
 		t.Fatalf("reserved bytes = %d, want %d", got, budget)
 	}
 }
+
+func TestGrepOneFileMarksReadErrorsAsIncomplete(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("opening directories as files is platform-specific")
+	}
+	dir := t.TempDir()
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agg, interrupted := grepOneFile(context.Background(), grepCandidate{
+		path: dir, size: info.Size(), app: "test",
+	}, func(string) bool { return false }, 10)
+	if interrupted {
+		t.Fatal("read error must not be reported as a timeout")
+	}
+	if agg.stat.Skipped != "read-error" {
+		t.Fatalf("Skipped = %q, want read-error", agg.stat.Skipped)
+	}
+	if !agg.stat.Truncated {
+		t.Fatal("read error must mark the file result incomplete")
+	}
+}
