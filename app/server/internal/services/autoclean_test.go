@@ -444,3 +444,58 @@ func TestRemoveEmptyUninstalledDirs(t *testing.T) {
 		t.Fatalf("nonEmpty=%v, want map[ghostapp:%s]", nonEmpty, want)
 	}
 }
+
+
+func TestExecuteCleanRuleAbortsBeforeDeletingOnIncompleteScan(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX absolute paths")
+	}
+	root := t.TempDir()
+	logPath := filepath.Join(root, "keep.log")
+	if err := os.WriteFile(logPath, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badParent := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(badParent, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := executeCleanRule(&CleanRule{
+		Action:  "delete",
+		LogDirs: []string{root, filepath.Join(badParent, "child")},
+	})
+	if err == nil {
+		t.Fatal("expected incomplete scan to abort cleanup")
+	}
+	if _, statErr := os.Stat(logPath); statErr != nil {
+		t.Fatalf("file from earlier scanned directory must remain untouched: %v", statErr)
+	}
+}
+
+func TestCleanEmptyItemsAbortsBeforeRemovingOnIncompleteScan(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX absolute paths")
+	}
+	seedInstalledApps(t, []string{"myapp"})
+	root := t.TempDir()
+	emptyPath := filepath.Join(root, "empty.log")
+	if err := os.WriteFile(emptyPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badParent := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(badParent, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	matchName, err := cleanNameMatcher("", "cleanEmpty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cleanEmptyItems([]string{root, filepath.Join(badParent, "child")}, matchName, 0)
+	if err == nil {
+		t.Fatal("expected incomplete scan to abort clean-empty")
+	}
+	if _, statErr := os.Stat(emptyPath); statErr != nil {
+		t.Fatalf("empty file must remain untouched after incomplete scan: %v", statErr)
+	}
+}
