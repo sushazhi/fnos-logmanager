@@ -55,10 +55,17 @@ jobs:
         with:
           go-version: '1.27'
 
+      - name: Run Go tests and vet
+        run: |
+          cd app/server
+          go test ./...
+          go vet ./...
+
       - name: Build Vue frontend
         run: |
           cd app/ui
           npm install
+          npm run test -- --run
           npm run build
 
       - name: Verify Vue build
