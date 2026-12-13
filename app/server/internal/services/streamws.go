@@ -624,16 +624,19 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 		cmd := exec.CommandContext(processCtx, "docker", "logs", "--tail", "0", message.Container, "-f")
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
+			processCancel()
 			client.writeJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
 			return
 		}
 		stderr, err := cmd.StderrPipe()
 		if err != nil {
+			processCancel()
 			client.writeJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
 			return
 		}
 
 		if err := cmd.Start(); err != nil {
+			processCancel()
 			client.writeJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
 			return
 		}
@@ -692,6 +695,7 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 		// process exiting after a resubscribe must not terminate the new stream.
 		go func() {
 			waitErr := cmd.Wait()
+			processCancel()
 			client.processMu.Lock()
 			current := client.processGeneration == generation
 			if current {
