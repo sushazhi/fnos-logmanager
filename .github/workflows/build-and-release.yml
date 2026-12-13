@@ -197,6 +197,38 @@ jobs:
           echo "Created package: ${PACKAGE_NAME}"
           ls -lh "../${PACKAGE_NAME}"
 
+      - name: Verify package structure
+        run: |
+          # 打包成功 ≠ 包可用：fnpack 在临时目录不可用时会以退出码 0 写出空包，
+          # 因此发布前必须校验体积、必需条目和包内 manifest 版本。
+          PKG="${PACKAGE_NAME}"
+          PKG_SIZE=$(stat -c%s "$PKG")
+          if [ "$PKG_SIZE" -lt 1048576 ]; then
+            echo "ERROR: 产物只有 ${PKG_SIZE} 字节，是空包/截断包"
+            exit 1
+          fi
+
+          ENTRY_LIST=$(tar -tzf "$PKG")
+          for entry in app.tgz manifest cmd/main cmd/install_init cmd/uninstall_init config/privilege wizard/install ICON.PNG; do
+            if ! echo "$ENTRY_LIST" | grep -qx "$entry"; then
+              echo "ERROR: 产物缺少必需条目 $entry"
+              exit 1
+            fi
+          done
+
+          if ! tar -xzOf "$PKG" manifest | grep -Eq "^version[[:space:]]*=[[:space:]]*${APP_VERSION}$"; then
+            echo "ERROR: 包内 manifest 版本与 ${APP_VERSION} 不一致"
+            exit 1
+          fi
+
+          APP_SIZE=$(tar -xzOf "$PKG" app.tgz | tar -tzvf - | awk '{s+=$3} END {print s+0}')
+          if [ "$APP_SIZE" -lt 20971520 ]; then
+            echo "ERROR: app.tgz 未压缩内容仅 ${APP_SIZE} 字节，服务端二进制很可能没进包"
+            exit 1
+          fi
+
+          echo "Package verified: ${PKG_SIZE} bytes, app payload ${APP_SIZE} bytes"
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:

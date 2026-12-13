@@ -47,6 +47,14 @@ var reservedAppDirs = map[string]bool{
 	"@System":    true,
 }
 
+// reservedAppDirPrefixes are name prefixes that must never be reported as an
+// uninstalled-app leftover regardless of what appcenter-cli returns. fnOS ships
+// system components and official apps under the trim.* namespace (the AI
+// runtime, trim.photos, ...); some of them live in @appcenter but are not part
+// of the user-installable app list. Deleting one would break a running system,
+// so they are always skipped — a missed cleanup is far cheaper than that.
+var reservedAppDirPrefixes = []string{"trim."}
+
 // volRe matches a storage volume root such as /vol1 or /vol2.
 var volRe = regexp.MustCompile(`^/(vol\d+)(?:/|$)`)
 
@@ -421,6 +429,11 @@ func isReservedAppDir(name string) bool {
 	if reservedAppDirs[name] {
 		return true
 	}
+	for _, p := range reservedAppDirPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
 	// Skip entries that don't look like application data dirs (dot/system files).
 	if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "@") {
 		return true
@@ -437,6 +450,7 @@ type LeftoverCandidate struct {
 	App           string `json:"app"`
 	Path          string `json:"path"`
 	RootType      string `json:"rootType,omitempty"`
+	RootLabel     string `json:"rootLabel,omitempty"`
 	Size          int64  `json:"size,omitempty"`
 	SizeFormatted string `json:"sizeFormatted,omitempty"`
 	Risk          string `json:"risk"`
@@ -496,6 +510,43 @@ func collectAppDataRoots() []string {
 	return roots
 }
 
+// collectInstallRoots enumerates per-app INSTALL roots: every
+// /volN/@appcenter plus the legacy /var/apps layout. A normal appcenter
+// uninstall already removes the app's directory here, so anything left is the
+// residue of an interrupted/failed uninstall — program files, not user data.
+// These roots are only scanned on explicit opt-in (includeInstallDirs).
+func collectInstallRoots() []string {
+	seen := map[string]bool{}
+	var roots []string
+	add := func(r string) {
+		if r != "" && !seen[r] {
+			seen[r] = true
+			roots = append(roots, r)
+		}
+	}
+	if entries, err := os.ReadDir("/"); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || !volRe.MatchString("/"+e.Name()+"/") {
+				continue
+			}
+			for _, name := range installRootNames {
+				add("/" + e.Name() + "/" + name)
+			}
+		}
+	}
+	if fi, err := os.Lstat("/var/apps"); err == nil && fi.IsDir() {
+		add("/var/apps")
+	}
+	return roots
+}
+
+// isInstallRoot reports whether dir is a per-app installation root
+// (/volN/@appcenter or the legacy /var/apps).
+func isInstallRoot(dir string) bool {
+	clean := filepath.Clean(dir)
+	return filepath.Base(clean) == "@appcenter" || clean == "/var/apps"
+}
+
 // riskOfRoot grades how sensitive a leftover is: temp data is disposable,
 // config/meta may hold reusable settings, data/home/share can contain
 // irreplaceable user content.
@@ -505,6 +556,10 @@ func riskOfRoot(rootName string) string {
 		return "low"
 	case "@appconf", "@appmeta":
 		return "medium"
+	case "@appcenter", "apps":
+		// Install roots: program files only. Reinstalling the app restores them,
+		// so a leftover there carries no user data.
+		return "low"
 	default:
 		return "high"
 	}
@@ -625,9 +680,14 @@ func dirSizeCapped(path string, maxEntries int) int64 {
 // scanLeftoverDirs finds leftover data directories of uninstalled apps on
 // every app-data root. Only dirs NOT in the installed set (case-insensitive),
 // not reserved, not symlinks and not empty qualify; @appshare dirs get an
-// additional ownership check.
-func scanLeftoverDirs(installedSet, usedShares, installedUsers map[string]bool) ([]LeftoverCandidate, []string) {
-	return scanLeftoverDirsOnRoots(collectAppDataRoots(), installedSet, usedShares, installedUsers)
+// additional ownership check. includeInstallDirs additionally scans the app
+// INSTALL roots (@appcenter, /var/apps) for interrupted-uninstall residue.
+func scanLeftoverDirs(installedSet, usedShares, installedUsers map[string]bool, includeInstallDirs bool) ([]LeftoverCandidate, []string) {
+	roots := collectAppDataRoots()
+	if includeInstallDirs {
+		roots = append(roots, collectInstallRoots()...)
+	}
+	return scanLeftoverDirsOnRoots(roots, installedSet, usedShares, installedUsers)
 }
 
 // scanLeftoverDirsOnRoots is scanLeftoverDirs over an explicit root list; the
@@ -635,6 +695,11 @@ func scanLeftoverDirs(installedSet, usedShares, installedUsers map[string]bool) 
 func scanLeftoverDirsOnRoots(roots []string, installedSet, usedShares, installedUsers map[string]bool) ([]LeftoverCandidate, []string) {
 	var candidates []LeftoverCandidate
 	var errors []string
+	// seenReal dedups by resolved path: the install roots (/var/apps and
+	// /volN/@appcenter) can resolve to the same directory (bind mount, older
+	// layouts), and the same leftover must not be listed — let alone moved —
+	// twice.
+	seenReal := map[string]bool{}
 	for _, baseDir := range roots {
 		normalizedBase := utils.SafePath(baseDir)
 		if normalizedBase == "" {
@@ -651,6 +716,22 @@ func scanLeftoverDirsOnRoots(roots []string, installedSet, usedShares, installed
 		}
 
 		rootName := filepath.Base(normalizedBase)
+		// Only @app* roots carry a meaningful "@app" suffix (data/conf/temp/…
+		// plus center for @appcenter); /var/apps gets no root label.
+		rootType := ""
+		if strings.HasPrefix(rootName, "@app") {
+			rootType = strings.TrimPrefix(rootName, "@app")
+		}
+		risk := riskOfRoot(rootName)
+		install := isInstallRoot(normalizedBase)
+		rootLabel := ""
+		if install {
+			risk = "low"
+			rootLabel = rootName
+			if filepath.Clean(normalizedBase) == "/var/apps" {
+				rootLabel = "/var/apps"
+			}
+		}
 		for _, entry := range entries {
 			if !entry.IsDir() {
 				continue
@@ -684,15 +765,25 @@ func scanLeftoverDirsOnRoots(roots []string, installedSet, usedShares, installed
 				continue
 			}
 
+			real := src
+			if rp, err := filepath.EvalSymlinks(src); err == nil {
+				real = rp
+			}
+			if seenReal[real] {
+				continue
+			}
+			seenReal[real] = true
+
 			size := dirSizeCapped(src, 100000)
 			candidates = append(candidates, LeftoverCandidate{
 				Kind:          "dir",
 				App:           appName,
 				Path:          src,
-				RootType:      strings.TrimPrefix(rootName, "@app"),
+				RootType:      rootType,
+				RootLabel:     rootLabel,
 				Size:          size,
 				SizeFormatted: utils.FormatBytes(size),
-				Risk:          riskOfRoot(rootName),
+				Risk:          risk,
 			})
 		}
 	}
@@ -790,9 +881,11 @@ func scanOrphanUsers(installedSet map[string]bool) []LeftoverCandidate {
 }
 
 // ScanUninstalledLeftovers scans for all leftover kinds of uninstalled apps
-// without modifying anything. It aborts with an error when the installed-app
+// without modifying anything. includeInstallDirs additionally scans the app
+// INSTALL roots (@appcenter, /var/apps), which hold program files and are
+// therefore off by default. It aborts with an error when the installed-app
 // list cannot be determined — scanning must never run on a guess.
-func ScanUninstalledLeftovers() (LeftoverScanResult, error) {
+func ScanUninstalledLeftovers(includeInstallDirs bool) (LeftoverScanResult, error) {
 	res := LeftoverScanResult{
 		RetentionHours: config.Get().RecycleRetentionHours,
 	}
@@ -805,7 +898,7 @@ func ScanUninstalledLeftovers() (LeftoverScanResult, error) {
 	installedUsers := collectInstalledUsers(installedApps)
 
 	var dirErrs []string
-	res.Dirs, dirErrs = scanLeftoverDirs(installedSet, usedShares, installedUsers)
+	res.Dirs, dirErrs = scanLeftoverDirs(installedSet, usedShares, installedUsers, includeInstallDirs)
 	res.Errors = append(res.Errors, dirErrs...)
 	res.Links = scanLinkResiduals(installedSet)
 	res.Users = scanOrphanUsers(installedSet)
@@ -829,8 +922,10 @@ func allowedSet(list []string) map[string]bool {
 // dirs are moved into the recycle bin, residual symlinks and orphaned users
 // are removed. Every requested target is re-validated against a FRESH scan,
 // so an app installed between scan and clean is never touched. Empty
-// selections clean nothing of that kind.
-func CleanUninstalledLeftovers(uid string, dirs, links, users []string) (types.RecycleCleanResult, error) {
+// selections clean nothing of that kind. includeInstallDirs must mirror the
+// scan that produced the selection: it decides whether install roots
+// (@appcenter, /var/apps) are part of the re-validation set.
+func CleanUninstalledLeftovers(uid string, dirs, links, users []string, includeInstallDirs bool) (types.RecycleCleanResult, error) {
 	result := types.RecycleCleanResult{}
 	if uid == "" {
 		uid = defaultRecycleUID
@@ -850,7 +945,7 @@ func CleanUninstalledLeftovers(uid string, dirs, links, users []string) (types.R
 	// ---- dirs -> recycle bin ----
 	if len(dirs) > 0 {
 		dirAllowed := allowedSet(dirs)
-		candDirs, errs := scanLeftoverDirs(installedSet, usedShares, installedUsers)
+		candDirs, errs := scanLeftoverDirs(installedSet, usedShares, installedUsers, includeInstallDirs)
 		result.Errors = append(result.Errors, errs...)
 		for _, cand := range candDirs {
 			if !dirAllowed[cand.Path] {
@@ -1023,6 +1118,12 @@ func isValidRestoreTarget(original string) bool {
 	}
 	m := volRe.FindStringSubmatch(o)
 	if len(m) != 2 {
+		// Legacy install layout: /var/apps/{app}. Require exactly one path
+		// segment after /var/apps so a tampered manifest can never redirect a
+		// restore deeper into /var (or alias /var/apps itself).
+		if rest, ok := strings.CutPrefix(o, "/var/apps/"); ok {
+			return rest != "" && rest != "." && rest != ".." && !strings.Contains(rest, "/")
+		}
 		return false
 	}
 	// Strip the leading "/volN/" prefix and require the very next path segment
@@ -1032,11 +1133,13 @@ func isValidRestoreTarget(original string) bool {
 	// ("/vol1//") that never matched, so EVERY legitimate target was rejected
 	// and restore always failed.
 	rest := strings.TrimPrefix(o, "/"+m[1]+"/")
-	firstSeg := rest
-	if idx := strings.IndexByte(rest, '/'); idx >= 0 {
-		firstSeg = rest[:idx]
+	// Require a real child path: restoring into the root folder itself (e.g.
+	// "/vol1/@appdata") would recreate a managed directory, not an app dir.
+	firstSeg, tail, ok := strings.Cut(rest, "/")
+	if !ok || tail == "" {
+		return false
 	}
-	for _, name := range appDataRootNames {
+	for _, name := range restorableRootNames {
 		if firstSeg == name {
 			return true
 		}
@@ -1151,6 +1254,17 @@ var appDataRootNames = []string{
 	"@apptemp",
 	"@appmeta",
 }
+
+// installRootNames are the per-app INSTALL root folder names (relative to a
+// storage volume). They hold the app's own program files, are managed by
+// appcenter, and are only scanned when the caller opts in.
+var installRootNames = []string{"@appcenter"}
+
+// restorableRootNames are the /volN first-level segments a recycle item may be
+// restored into: every app-data root plus @appcenter (install dirs moved to the
+// recycle bin by the opt-in install-root scan). isAppDataRoot deliberately stays
+// narrower — @appcenter is not a data root.
+var restorableRootNames = append(append([]string{}, appDataRootNames...), "@appcenter")
 
 // isAppDataRoot reports whether a log dir is an fnOS app-data root on any
 // storage volume (e.g. /vol1/@appdata, /vol2/@appshare) whose one-level

@@ -3,11 +3,22 @@ package routes
 import (
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/sushazhi/fnos-logmanager/internal/middleware"
 	"github.com/sushazhi/fnos-logmanager/internal/services"
 )
+
+// queryBool parses an optional boolean query parameter. Absent/invalid values
+// are false so optional features stay off unless the client explicitly opts in.
+func queryBool(c *gin.Context, key string) bool {
+	switch strings.ToLower(strings.TrimSpace(c.Query(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
 
 // RegisterUtilRoutes registers utility API routes (path conversion, etc.)
 func RegisterUtilRoutes(rg *gin.RouterGroup) {

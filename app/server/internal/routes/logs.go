@@ -1607,9 +1607,12 @@ func cleanEmptyDirsHandler(c *gin.Context) {
 
 // scanUninstalledLeftoversHandler previews all detected leftovers of
 // uninstalled apps (dirs / residual symlinks / orphaned users) without
-// modifying anything.
+// modifying anything. includeInstallDirs=1 additionally scans the app INSTALL
+// roots (@appcenter and /var/apps); it is off unless explicitly requested
+// because those dirs hold program files, not user data.
 func scanUninstalledLeftoversHandler(c *gin.Context) {
-	res, err := services.ScanUninstalledLeftovers()
+	includeInstallDirs := queryBool(c, "includeInstallDirs")
+	res, err := services.ScanUninstalledLeftovers(includeInstallDirs)
 	if err != nil {
 		slog.Error("failed to scan uninstalled app leftovers", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -1634,9 +1637,10 @@ func cleanUninstalledTrashHandler(c *gin.Context) {
 	)
 
 	var req struct {
-		Dirs  []string `json:"dirs"`
-		Links []string `json:"links"`
-		Users []string `json:"users"`
+		Dirs               []string `json:"dirs"`
+		Links              []string `json:"links"`
+		Users              []string `json:"users"`
+		IncludeInstallDirs bool     `json:"includeInstallDirs"`
 	}
 	// Empty body is allowed for backwards compatibility with older clients
 	// whose one-click clean only moved leftover DIRS into the recycle bin.
@@ -1645,9 +1649,10 @@ func cleanUninstalledTrashHandler(c *gin.Context) {
 	// things the caller never opted into.
 	_ = c.ShouldBindJSON(&req)
 
+	includeInstallDirs := req.IncludeInstallDirs || queryBool(c, "includeInstallDirs")
 	dirs, links, users := req.Dirs, req.Links, req.Users
 	if len(dirs) == 0 && len(links) == 0 && len(users) == 0 {
-		scan, err := services.ScanUninstalledLeftovers()
+		scan, err := services.ScanUninstalledLeftovers(includeInstallDirs)
 		if err != nil {
 			slog.Error("failed to scan uninstalled app leftovers", "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -1658,7 +1663,7 @@ func cleanUninstalledTrashHandler(c *gin.Context) {
 		}
 	}
 
-	result, err := services.CleanUninstalledLeftovers(uid, dirs, links, users)
+	result, err := services.CleanUninstalledLeftovers(uid, dirs, links, users, includeInstallDirs)
 	if err != nil {
 		slog.Error("failed to clean uninstalled app leftovers", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "清理已卸载应用残余失败"})

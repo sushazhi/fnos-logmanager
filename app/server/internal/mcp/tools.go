@@ -500,10 +500,18 @@ func registerTools() {
 		})
 
 	// ---- 已卸载应用残留清理（扫描预览 + 移入回收站 + 还原） ----
-	registerTool("scan_uninstalled_leftovers", "扫描已卸载应用的残留（数据目录/失效符号链接/docker-* 遗留系统账号），不执行任何清理，返回带大小与风险等级的候选列表，供确认后再清理",
-		objectSchema(nil, map[string]map[string]interface{}{}),
+	registerTool("scan_uninstalled_leftovers", "扫描已卸载应用的残留（数据目录/失效符号链接/docker-* 遗留系统账号），不执行任何清理，返回带大小与风险等级的候选列表，供确认后再清理。includeInstallDirs=true 时额外扫描应用安装目录（/volN/@appcenter、/var/apps）中因卸载中断遗留的程序目录，默认关闭",
+		objectSchema(nil, map[string]map[string]interface{}{
+			"includeInstallDirs": boolProp("是否同时扫描应用安装目录（@appcenter、/var/apps）。这些目录存放程序本体，默认不扫描"),
+		}),
 		func(args json.RawMessage) (string, error) {
-			res, err := services.ScanUninstalledLeftovers()
+			var in struct {
+				IncludeInstallDirs bool `json:"includeInstallDirs"`
+			}
+			if len(args) > 0 {
+				_ = json.Unmarshal(args, &in)
+			}
+			res, err := services.ScanUninstalledLeftovers(in.IncludeInstallDirs)
 			if err != nil {
 				return "", err
 			}
@@ -518,15 +526,17 @@ func registerTools() {
 
 	registerTool("clean_uninstalled_dirs", "将已卸载应用的残留目录移入回收站（超过保留期后自动清空），可选同时删除残留符号链接与 Docker 应用遗留的 docker-* 系统账号。不带参数时清理全部扫描到的残留目录（不删链接与账号）。绝不触碰已安装应用。",
 		objectSchema(nil, map[string]map[string]interface{}{
-			"dirs":  strProp("要清理的残留目录路径列表，如 [\"/vol1/@appdata/redis\"]；省略则清理全部扫描到的残留目录"),
-			"links": strProp("要删除的残留符号链接路径列表，如 [\"/usr/local/bin/redis-cli\"]；省略则不清理链接"),
-			"users": strProp("要删除的遗留系统账号列表（Docker 应用卸载后遗留的 docker-* 账号），如 [\"docker-redis\"]；省略则不清理账号"),
+			"dirs":               strArrProp("要清理的残留目录路径列表，如 [\"/vol1/@appdata/redis\"]；省略则清理全部扫描到的残留目录"),
+			"links":              strArrProp("要删除的残留符号链接路径列表，如 [\"/usr/local/bin/redis-cli\"]；省略则不清理链接"),
+			"users":              strArrProp("要删除的遗留系统账号列表（Docker 应用卸载后遗留的 docker-* 账号），如 [\"docker-redis\"]；省略则不清理账号"),
+			"includeInstallDirs": boolProp("是否允许清理应用安装目录（/volN/@appcenter、/var/apps）中的残留。必须与扫描时保持一致，默认关闭"),
 		}),
 		func(args json.RawMessage) (string, error) {
 			var in struct {
-				Dirs  []string `json:"dirs"`
-				Links []string `json:"links"`
-				Users []string `json:"users"`
+				Dirs               []string `json:"dirs"`
+				Links              []string `json:"links"`
+				Users              []string `json:"users"`
+				IncludeInstallDirs bool     `json:"includeInstallDirs"`
 			}
 			if len(args) > 0 {
 				_ = json.Unmarshal(args, &in)
@@ -535,7 +545,7 @@ func registerTools() {
 			if len(dirs) == 0 && len(links) == 0 && len(users) == 0 {
 				// Backwards-compatible default: clean every leftover dir found
 				// by a fresh scan (links/users are left alone).
-				scan, err := services.ScanUninstalledLeftovers()
+				scan, err := services.ScanUninstalledLeftovers(in.IncludeInstallDirs)
 				if err != nil {
 					return "", err
 				}
@@ -543,7 +553,7 @@ func registerTools() {
 					dirs = append(dirs, d.Path)
 				}
 			}
-			result, err := services.CleanUninstalledLeftovers("", dirs, links, users)
+			result, err := services.CleanUninstalledLeftovers("", dirs, links, users, in.IncludeInstallDirs)
 			if err != nil {
 				return "", err
 			}

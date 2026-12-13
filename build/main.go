@@ -425,12 +425,19 @@ func buildPackage(force, noSign bool) {
 	if err := runCmd(buildDir, fnpackPath, args...); err != nil {
 		if !noSign {
 			log("  Hint: 签名需要已导入的开发者证书，先执行 fnpack cert import -key <key> -crt <crt>；")
-			log("        只想本地调试可加 -nosign 跳过签名。")
+			log("        不想签名可去掉 -sign（默认即为不签名）。")
 		}
 		fatal(fmt.Errorf("fnpack build failed: %v", err))
 	}
 	if !fileExists(fpkOut) {
 		fatal(fmt.Errorf("fnpack build failed: logmanager.fpk not found"))
+	}
+	// fnpack 可能在临时目录不可用时仍返回 0 并写出空包，必须校验结构再收工。
+	if err := verifyPackage(fpkOut, appVersion); err != nil {
+		fatal(fmt.Errorf("产物校验失败: %w", err))
+	}
+	if info, err := os.Stat(fpkOut); err == nil {
+		log(fmt.Sprintf("  Verified package: %.2f MB, structure complete", float64(info.Size())/(1024*1024)))
 	}
 	finalName := "logmanager-" + appVersion + ".fpk"
 	if err := os.Rename(fpkOut, filepath.Join(projectDir, finalName)); err != nil {
@@ -452,13 +459,43 @@ func main() {
 		fFlag       = flag.Bool("f", false, "强制重新下载所有依赖（-force 的短别名）")
 		skipVueFlag = flag.Bool("skip-vue", false, "跳过 Vue 前端构建")
 		cleanFlag   = flag.Bool("clean", false, "强制全量构建（忽略所有缓存）")
-		noSignFlag  = flag.Bool("nosign", false, "跳过签名（产出仅供本地调试，不能上架）")
+		noSignFlag  = flag.Bool("nosign", false, "跳过签名（默认行为，保留此参数仅为兼容旧调用）")
+		signFlag    = flag.Bool("sign", false, "使用本机已导入的开发者证书签名（默认不签名）")
 		skipServer  = flag.Bool("skip-server", false, "跳过 Go 服务端编译（复用 .local-build/app/server 中已有的二进制）")
+		verifyPath  = flag.String("verify", "", "只校验指定的 .fpk（不执行构建），用于出包后复查或排查空包")
+		tmpRoot     = flag.String("tmp", "", "临时目录根（默认 <项目>/.tmp-build；TEMP 与 GOTMPDIR 固定在其下）")
 	)
 	flag.Parse()
 
 	projectDir = findProjectRoot()
 	buildDir = filepath.Join(projectDir, ".local-build")
+
+	// 单独校验模式：buildtool -verify logmanager-0.8.1-15.fpk -version 0.8.1-15
+	if strings.TrimSpace(*verifyPath) != "" {
+		ver := strings.TrimSpace(*versionFlag)
+		if ver == "" {
+			ver = strings.TrimSpace(*vFlag)
+		}
+		if ver == "" {
+			ver = readManifestVersion()
+		}
+		norm, err := normalizeVersion(ver)
+		if err != nil {
+			fatal(err)
+		}
+		if err := verifyPackage(*verifyPath, norm); err != nil {
+			fatal(err)
+		}
+		log("Package verified: " + *verifyPath)
+		return
+	}
+
+	// 构建前固定临时目录：系统 TEMP 对 fnpack 不可写时会静默产出空包，
+	// 这一步是唯一可靠的规避手段。
+	layout, err := prepareTempDirs(projectDir, buildDir, *tmpRoot)
+	if err != nil {
+		fatal(err)
+	}
 
 	rawVersion := strings.TrimSpace(*versionFlag)
 	if rawVersion == "" {
@@ -470,7 +507,6 @@ func main() {
 	} else {
 		log("Using version from parameter: " + rawVersion)
 	}
-	var err error
 	appVersion, err = normalizeVersion(rawVersion)
 	if err != nil {
 		fatal(err)
@@ -478,13 +514,18 @@ func main() {
 	if appVersion != rawVersion {
 		log("Version normalized for fnpack: " + rawVersion + " -> " + appVersion)
 	}
-	if !*noSignFlag {
-		log("Signing enabled (fnpack build with the imported developer certificate)")
+	noSign := !*signFlag
+	if noSign && *noSignFlag {
+		log("Unsigned build (default: -nosign)")
+	} else if noSign {
+		log("Unsigned build (default). 需要签名的发布包请加 -sign")
 	} else {
-		log("WARNING: -nosign => 无签名包，仅可本地调试，不能提交上架")
+		log("Signing enabled (fnpack build with the imported developer certificate)")
 	}
 	force := *forceFlag || *fFlag
 	log("Platform: " + platform())
+	log("TEMP: " + layout.Temp)
+	log("GOTMPDIR: " + layout.GoTmp)
 	log("========================================")
 	log("  fnOS LogManager - Build")
 	log("  Version: " + appVersion)
@@ -507,5 +548,5 @@ func main() {
 	} else {
 		buildServer()
 	}
-	buildPackage(force, *noSignFlag)
+	buildPackage(force, noSign)
 }

@@ -296,6 +296,7 @@ export const useLogsStore = defineStore('logs', () => {
     links: string[]
     users: string[]
     retentionHours: number
+    includeInstallDirs?: boolean
   }
 
   async function cleanUninstalledDirs(sel?: UninstalledCleanSelection): Promise<void> {
@@ -305,6 +306,7 @@ export const useLogsStore = defineStore('logs', () => {
     const links = sel?.links || []
     const users = sel?.users || []
     const retentionHours = sel?.retentionHours || 24
+    const includeInstallDirs = sel?.includeInstallDirs === true
 
     const parts: string[] = []
     if (dirs.length) parts.push(`${dirs.length} 个残留目录（移入回收站）`)
@@ -314,7 +316,9 @@ export const useLogsStore = defineStore('logs', () => {
 
     const confirmed = await confirm({
       title: '清理已卸载应用残留',
-      message: `将清理已卸载应用的：\n${parts.join('\n')}\n\n残留目录在 ${retentionHours} 小时内可从回收站还原，到期自动清空。\n只会处理已卸载应用，不会影响已安装应用。`,
+      message: `将清理已卸载应用的：\n${parts.join('\n')}\n\n残留目录在 ${retentionHours} 小时内可从回收站还原，到期自动清空。\n只会处理已卸载应用，不会影响已安装应用。${
+        includeInstallDirs ? '\n已包含应用安装目录（@appcenter、/var/apps）中的残留：这些是程序本体，重装应用即可恢复。' : ''
+      }`,
       type: 'danger',
       confirmText: '确认清理'
     })
@@ -329,7 +333,7 @@ export const useLogsStore = defineStore('logs', () => {
         usersRemoved: string[]
         errors: string[]
         message: string
-      }>('/api/dirs/clean-uninstalled-trash', { dirs, links, users })
+      }>('/api/dirs/clean-uninstalled-trash', { dirs, links, users, includeInstallDirs })
       const total = data.moved + (data.linksRemoved?.length || 0) + (data.usersRemoved?.length || 0)
       if (data.errors && data.errors.length > 0) {
         setStatus(`已清理 ${total} 项，但有 ${data.errors.length} 个错误：${data.errors.join('；')}`, 'warning')

@@ -69,6 +69,11 @@
   - 批量清理旧归档
   - 清理已卸载应用的空文件夹
 
+- **已卸载应用残留清理**
+  - 扫描 `/volN/@appdata`、`@appshare`、`@appconf`、`@apphome`、`@apptemp`、`@appmeta` 下属于已卸载应用的数据目录、失效符号链接与 `docker-*` 遗留账号
+  - 可选扫描**应用安装目录**（`/volN/@appcenter`、老布局 `/var/apps`）：默认关闭，因为这些目录放的是程序本体，正常卸载由应用中心清理，只有卸载中断才会残留
+  - 安装目录残留同样移入回收站，重装应用前可随时还原；`trim.*` 系统组件始终跳过
+
 - **系统空间清理**（可视化）
   - 分析磁盘与各分区占用，用占用条 + 分类占比条直观展示「谁占了多少」
   - **扫描结果持久化 + 后台定期刷新**：一次全量扫描要逐项 `stat` 各目录树（真机上要几秒到几十秒），因此结果会落盘到 `{DataDir}/config/space_scan_cache.json`（原子写：临时文件 + `rename`），重启或升级应用后重开面板**不再等待全量扫描**
@@ -251,7 +256,7 @@
 | 查看归档 | 点击"归档日志"查看压缩的日志文件 |
 | Docker日志 | 点击"Docker日志"查看容器日志 |
 | 进程管理 | 查看运行进程、进程日志，支持结束进程 |
-| 清理残留 | 清理已卸载应用的残留目录（移入回收站，可还原） |
+| 清理残留 | 清理已卸载应用的残留目录（移入回收站，可还原）；可勾选同时扫描 `@appcenter`、`/var/apps` 安装目录 |
 | 回收站还原 | 查看回收站项目并还原到原始位置 |
 | 自动清理 | 配置定时清理规则，按大小/天数/模式自动清理 |
 | 通知设置 | 点击"通知设置"配置监控规则和通知渠道 |
@@ -408,7 +413,29 @@ cd .. && ./.local-build/buildtool
 
 Windows 下二进制为 `.local-build\buildtool.exe`，调用时替换路径分隔符即可。
 
-参数：`-version`/`-v`、`-force`/`-f`、`-skip-vue`、`-skip-server`、`-nosign`、`-clean`。
+参数：`-version`/`-v`、`-force`/`-f`、`-skip-vue`、`-skip-server`、`-nosign`、`-clean`、`-verify <fpk>`。
+
+### 构建目录与产物校验
+
+- `.local-build/` 是**打包源**（fnpack 的输入），不要把它或它的父目录设成 `TEMP`：fnpack 会把打包源复制进临时目录，导致递归自我复制。
+- `.tmp-build/{ftmp,gotmp}` 是项目内的临时目录与 Go 构建缓存，`buildtool` 会自动固定使用它们（也可用 `-tmp` 指定其它根目录），构建结束可直接删。
+- 构建结束会自动校验产物，任何一项不满足都会让构建失败：
+  - 产物 ≥ 1 MiB（fnpack 曾出现“退出码 0 但只写出 32 字节空包”）
+  - 顶层必需条目齐全（`app.tgz`、`manifest`、`cmd/*`、`config/*`、`wizard/*`、图标）
+  - 包内 `manifest` 的 `version` 与本次构建版本一致
+  - `app.tgz` 内含两个服务端二进制，且未压缩体积 ≥ 20 MiB
+- 单独复查已有产物：
+
+```bash
+./.local-build/buildtool -verify logmanager-0.8.1-15.fpk -version 0.8.1-15
+```
+
+- 需要随产物附带 SHA256 校验文件时，可自行生成（PowerShell）：
+
+```powershell
+$hash = (Get-FileHash .\logmanager-0.8.1-15.fpk -Algorithm SHA256).Hash.ToLower()
+"$hash  logmanager-0.8.1-15.fpk" | Set-Content -Encoding ascii .\logmanager-0.8.1-15.fpk.sha256
+```
 
 ### 版本号规范
 

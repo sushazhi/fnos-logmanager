@@ -24,6 +24,13 @@
               <div class="option-desc">
                 扫描已卸载应用遗留的数据目录、失效链接和系统账号（安装 Docker 应用时创建的 docker-* 账号），勾选确认后清理。目录移入回收站（{{ retentionHours }} 小时内可还原），链接和账号直接删除。
               </div>
+              <label class="install-scan-opt">
+                <input type="checkbox" v-model="includeInstallDirs" :disabled="scanning" />
+                <span>同时扫描应用安装目录（@appcenter、/var/apps）</span>
+              </label>
+              <div class="install-scan-hint">
+                默认不扫描：这些目录存放程序本体，正常卸载会由应用中心清理，只有卸载中断才可能残留。
+              </div>
             </div>
             <button class="danger hm-ripple-btn" :disabled="running || scanning" @click="scan">
               {{ scanning ? '扫描中...' : '扫描' }}
@@ -57,7 +64,8 @@
                   <span class="scan-item-name">
                     {{ item.app }}
                     <span class="risk-badge" :class="'risk-' + item.risk">{{ riskLabel(item.risk) }}</span>
-                    <span v-if="item.rootType" class="scan-item-root">@app{{ item.rootType }}</span>
+                    <span v-if="item.rootLabel" class="scan-item-root">{{ item.rootLabel }}</span>
+                    <span v-else-if="item.rootType" class="scan-item-root">@app{{ item.rootType }}</span>
                   </span>
                   <span class="scan-item-path">{{ item.path }}</span>
                 </span>
@@ -185,6 +193,7 @@ interface LeftoverCandidate {
   app: string
   path: string
   rootType?: string
+  rootLabel?: string
   size?: number
   sizeFormatted?: string
   risk: string
@@ -204,6 +213,7 @@ export interface UninstalledCleanSelection {
   links: string[]
   users: string[]
   retentionHours: number
+  includeInstallDirs?: boolean
 }
 
 const emit = defineEmits<{
@@ -225,6 +235,9 @@ const restoreError = ref('')
 const scanning = ref(false)
 const scanned = ref(false)
 const scanError = ref('')
+// 应用安装目录（@appcenter、/var/apps）里放的是程序本体，只有卸载中断才会留下
+// 残骸，因此默认不扫描，需用户显式勾选。
+const includeInstallDirs = ref(false)
 const scanResult = ref<ScanResult>({ dirs: [], links: [], users: [], retentionHours: 24 })
 const selectedDirs = ref<string[]>([])
 const selectedLinks = ref<string[]>([])
@@ -257,7 +270,8 @@ async function scan(): Promise<void> {
   scanning.value = true
   scanError.value = ''
   try {
-    const data = await api.get<ScanResult>('/api/dirs/clean-uninstalled-scan')
+    const query = includeInstallDirs.value ? '?includeInstallDirs=1' : ''
+    const data = await api.get<ScanResult>('/api/dirs/clean-uninstalled-scan' + query)
     scanResult.value = {
       dirs: data.dirs || [],
       links: data.links || [],
@@ -303,7 +317,8 @@ function cleanSelected(): void {
     dirs: selectedDirs.value,
     links: selectedLinks.value,
     users: selectedUsers.value,
-    retentionHours: retentionHours.value
+    retentionHours: retentionHours.value,
+    includeInstallDirs: includeInstallDirs.value
   })
 }
 
@@ -505,6 +520,30 @@ onMounted(() => {
   font-size: var(--font-size-sm);
   color: var(--text-color-3);
   line-height: 1.5;
+}
+
+.install-scan-opt {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  margin-top: var(--spacing-sm);
+  font-size: var(--font-size-sm);
+  color: var(--text-color-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.install-scan-opt input {
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
+}
+
+.install-scan-hint {
+  margin-top: var(--spacing-xs);
+  font-size: var(--font-size-xs);
+  color: var(--text-color-3);
+  line-height: 1.4;
 }
 
 .option-item button {

@@ -287,3 +287,113 @@ func TestMoveToTrashRoundtripAndSuffixes(t *testing.T) {
 		t.Error("first manifest entry must survive the second same-name move")
 	}
 }
+
+// Opt-in install-root scan: an interrupted uninstall can leave program files in
+// @appcenter (and the legacy /var/apps). Those must be reported — but only for
+// apps that are really gone, never for installed or reserved system entries.
+func TestScanInstallRootLeftovers(t *testing.T) {
+	requireLinux(t)
+	root, rootAbs := newScanRootFixture(t, "@appcenter")
+	makeAppDir(t, rootAbs, "moviepilot")        // installed -> never flagged
+	makeAppDir(t, rootAbs, "oldtool")           // uninstalled -> flagged
+	makeAppDir(t, rootAbs, "trim.ai-runtime-7") // system component -> reserved
+	makeAppDir(t, rootAbs, "@System")           // reserved
+	makeAppDir(t, rootAbs, ".hidden")           // reserved
+
+	installed := lowerSet([]string{"moviepilot"})
+	cands, errs := scanLeftoverDirsOnRoots([]string{root}, installed, nil, nil)
+	if len(errs) != 0 {
+		t.Fatalf("unexpected scan errors: %v", errs)
+	}
+	if findCandidate(cands, "moviepilot") != nil {
+		t.Error("installed app's install dir must not be flagged")
+	}
+	for _, reserved := range []string{"trim.ai-runtime-7", "@System", ".hidden"} {
+		if findCandidate(cands, reserved) != nil {
+			t.Errorf("reserved install dir %q must not be flagged", reserved)
+		}
+	}
+	c := findCandidate(cands, "oldtool")
+	if c == nil {
+		t.Fatal("uninstalled app's install dir was not flagged")
+	}
+	if c.Risk != "low" {
+		t.Errorf("install-dir leftover risk must be low, got %q", c.Risk)
+	}
+	if c.RootType != "center" || c.RootLabel != "@appcenter" {
+		t.Errorf("unexpected root labelling: type=%q label=%q", c.RootType, c.RootLabel)
+	}
+}
+
+func TestIsInstallRoot(t *testing.T) {
+	requireLinux(t)
+	if !isInstallRoot("/vol1/@appcenter") || !isInstallRoot("/vol2/@appcenter/") {
+		t.Error("@appcenter roots must be recognised on every volume")
+	}
+	if !isInstallRoot("/var/apps") {
+		t.Error("/var/apps must be recognised as a legacy install root")
+	}
+	if isInstallRoot("/vol1/@appdata") || isInstallRoot("/var/apps/redis") {
+		t.Error("data roots and per-app dirs are not install roots")
+	}
+}
+
+// Two roots resolving to the same directory (e.g. /var/apps bind-mounted to
+// @appcenter) must yield a single candidate, otherwise the same leftover is
+// listed twice and could be moved twice.
+func TestScanLeftoverDirsDedupesRealPaths(t *testing.T) {
+	requireLinux(t)
+	root, rootAbs := newScanRootFixture(t, "@appcenter")
+	makeAppDir(t, rootAbs, "oldtool")
+
+	linkRoot := filepath.Join(filepath.Dir(rootAbs), "varapps")
+	if err := os.Symlink(rootAbs, linkRoot); err != nil {
+		t.Skipf("cannot create symlink fixture: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(linkRoot) })
+
+	cands, errs := scanLeftoverDirsOnRoots([]string{root, linkRoot}, map[string]bool{}, nil, nil)
+	if len(errs) != 0 {
+		t.Fatalf("unexpected scan errors: %v", errs)
+	}
+	n := 0
+	for _, c := range cands {
+		if c.App == "oldtool" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("same leftover reported %d times, want 1: %+v", n, cands)
+	}
+}
+
+func TestIsValidRestoreTargetInstallRoots(t *testing.T) {
+	requireLinux(t)
+	valid := []string{
+		"/vol1/@appdata/redis",
+		"/vol2/@appshare/媒体库",
+		"/vol1/@appcenter/oldtool",
+		"/var/apps/oldtool",
+	}
+	for _, p := range valid {
+		if !isValidRestoreTarget(p) {
+			t.Errorf("%q must be a valid restore target", p)
+		}
+	}
+	invalid := []string{
+		"",
+		"relative/path",
+		"/var/apps",
+		"/var/apps/",
+		"/var/apps/oldtool/data",
+		"/var/apps/../etc/passwd",
+		"/vol1/@appdata",
+		"/vol1/redis",
+		"/tmp/@appdata/redis",
+	}
+	for _, p := range invalid {
+		if isValidRestoreTarget(p) {
+			t.Errorf("%q must NOT be a valid restore target", p)
+		}
+	}
+}
