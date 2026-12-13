@@ -500,12 +500,17 @@ func (c *dockerStreamClient) writeJSON(v interface{}) error {
 }
 
 func (c *dockerStreamClient) writeJSONForGeneration(generation uint64, v interface{}) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
 	c.processMu.Lock()
-	defer c.processMu.Unlock()
-	if c.processGeneration != generation {
+	current := c.processGeneration == generation
+	c.processMu.Unlock()
+	if !current || c.ws == nil {
 		return nil
 	}
-	return c.writeJSON(v)
+	c.ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	return c.ws.WriteJSON(v)
 }
 
 func (c *dockerStreamClient) writeMessage(messageType int, data []byte) error {
