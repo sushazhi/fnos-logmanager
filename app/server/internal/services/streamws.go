@@ -227,7 +227,11 @@ func ServeLogStreamWS(w http.ResponseWriter, r *http.Request) {
 				close(msgCh)
 				return
 			}
-			msgCh <- msg
+			select {
+			case msgCh <- msg:
+			case <-client.cancel:
+				return
+			}
 		}
 	}()
 
@@ -451,7 +455,28 @@ type dockerStreamClient struct {
 	container       string
 	dockerProcess   *exec.Cmd
 	cancel          chan struct{}
+	writeMu         sync.Mutex
 	intentionalKill atomic.Bool // set to true when unsubscribe kills the process
+}
+
+func (c *dockerStreamClient) writeJSON(v interface{}) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.ws == nil {
+		return nil
+	}
+	c.ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	return c.ws.WriteJSON(v)
+}
+
+func (c *dockerStreamClient) writeMessage(messageType int, data []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.ws == nil {
+		return nil
+	}
+	c.ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	return c.ws.WriteMessage(messageType, data)
 }
 
 var (
@@ -485,7 +510,7 @@ func ServeDockerStreamWS(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("docker stream WebSocket client connected", "clientIP", clientIP)
 
-	conn.WriteJSON(map[string]string{"type": wsTypeConnected})
+	client.writeJSON(map[string]string{"type": wsTypeConnected})
 
 	cfg := DefaultWSConfig()
 	conn.SetReadLimit(cfg.ReadLimit)
@@ -510,7 +535,11 @@ func ServeDockerStreamWS(w http.ResponseWriter, r *http.Request) {
 				close(msgCh)
 				return
 			}
-			msgCh <- msg
+			select {
+			case msgCh <- msg:
+			case <-client.cancel:
+				return
+			}
 		}
 	}()
 
@@ -523,8 +552,7 @@ func ServeDockerStreamWS(w http.ResponseWriter, r *http.Request) {
 			handleDockerStreamMessage(conn, msg, client)
 
 		case <-heartbeatTicker.C:
-			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			if err := client.writeMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
 
@@ -540,22 +568,22 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 		Container string `json:"container"`
 	}
 	if err := json.Unmarshal(msg, &message); err != nil {
-		conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "Invalid message format"})
+		client.writeJSON(map[string]string{"type": wsTypeError, "message": "Invalid message format"})
 		return
 	}
 
 	switch message.Type {
 	case "ping":
-		conn.WriteJSON(map[string]string{"type": wsTypePong})
+		client.writeJSON(map[string]string{"type": wsTypePong})
 
 	case "subscribe":
 		if message.Container == "" {
-			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "Missing container name"})
+			client.writeJSON(map[string]string{"type": wsTypeError, "message": "Missing container name"})
 			return
 		}
 
 		if !utils.IsValidContainerName(message.Container) {
-			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "Invalid container name"})
+			client.writeJSON(map[string]string{"type": wsTypeError, "message": "Invalid container name"})
 			return
 		}
 
@@ -569,24 +597,24 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 		cmd := exec.Command("docker", "logs", "--tail", "0", message.Container, "-f")
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
-			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
+			client.writeJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
 			return
 		}
 		stderr, err := cmd.StderrPipe()
 		if err != nil {
-			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
+			client.writeJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
 			return
 		}
 
 		if err := cmd.Start(); err != nil {
-			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
+			client.writeJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
 			return
 		}
 
 		client.dockerProcess = cmd
 		dockerStreamClients.Store(conn, client)
 
-		conn.WriteJSON(map[string]interface{}{
+		client.writeJSON(map[string]interface{}{
 			"type":      wsTypeSubscribed,
 			"container": message.Container,
 		})
@@ -598,7 +626,7 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 				n, err := stdout.Read(buf)
 				if n > 0 {
 					content := utils.FilterSensitiveInfo(string(buf[:n]))
-					conn.WriteJSON(map[string]interface{}{
+					client.writeJSON(map[string]interface{}{
 						"type":    wsTypeData,
 						"content": content,
 					})
@@ -616,7 +644,7 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 				n, err := stderr.Read(buf)
 				if n > 0 {
 					content := utils.FilterSensitiveInfo(string(buf[:n]))
-					conn.WriteJSON(map[string]interface{}{
+					client.writeJSON(map[string]interface{}{
 						"type":    wsTypeData,
 						"content": content,
 					})
@@ -634,7 +662,7 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 			// ProcessState.Exited() is unreliable here — on Linux, SIGKILL causes
 			// Exited() to return false, making the old guard condition always true.
 			if !client.intentionalKill.Load() {
-				conn.WriteJSON(map[string]interface{}{
+				client.writeJSON(map[string]interface{}{
 					"type":    wsTypeError,
 					"message": "Docker process exited",
 				})
@@ -652,7 +680,7 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 		client.dockerProcess = nil
 		client.container = ""
 		dockerStreamClients.Delete(conn)
-		conn.WriteJSON(map[string]string{"type": wsTypeUnsubscribed})
+		client.writeJSON(map[string]string{"type": wsTypeUnsubscribed})
 	}
 }
 
