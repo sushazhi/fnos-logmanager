@@ -157,3 +157,34 @@ func TestDirScanResultMetaForAvoidsRestat(t *testing.T) {
 		t.Error("expected ok=false for a missing file")
 	}
 }
+
+
+func TestScanDirResultDoesNotCacheIncompleteInventory(t *testing.T) {
+	root := scanTestDir(t)
+	badPath := filepath.Join(root, "changing-path")
+	if err := os.WriteFile(badPath, []byte("not a directory"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	InvalidateDirScanCache()
+	first := ScanDirResult(badPath)
+	if first.Err == nil {
+		t.Fatal("expected an error when scanning a regular file as a directory")
+	}
+
+	if err := os.Remove(badPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(badPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeScanTestFile(t, badPath, "recovered.log", 4)
+
+	second := ScanDirResult(badPath)
+	if second.Err != nil {
+		t.Fatalf("recovered scan returned error: %v", second.Err)
+	}
+	if len(second.LogFiles) != 1 {
+		t.Fatalf("recovered scan found %d logs, want 1", len(second.LogFiles))
+	}
+}
