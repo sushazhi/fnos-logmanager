@@ -90,6 +90,7 @@ var (
 	dirScanCache      = make(map[string]*dirScanCacheEntry)
 	dirScanRunning    = make(map[string]*dirScanInflight)
 	dirScanGeneration uint64
+	dirScanWalk       = walkDirForLogs
 )
 
 // InvalidateDirScanCache 清空目录扫描缓存。
@@ -143,7 +144,7 @@ func ScanDirResult(dir string) *dirScanResult {
 		dirScanRunning[normalized] = running
 		dirScanMu.Unlock()
 
-		result := walkDirForLogs(normalized)
+		result := dirScanWalk(normalized)
 
 		dirScanMu.Lock()
 		running.result = result
