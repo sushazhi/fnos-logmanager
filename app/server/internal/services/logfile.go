@@ -298,9 +298,9 @@ func GetAppNames() ([]string, error) {
 			continue
 		}
 
-		files, err := findFiles(normalizedDir, isLogFile, 10000)
+		files, err := findFiles(normalizedDir, isLogFile, findFilesHardCap)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("扫描应用名称目录 %s 失败: %w", normalizedDir, err)
 		}
 
 		for _, file := range files {
