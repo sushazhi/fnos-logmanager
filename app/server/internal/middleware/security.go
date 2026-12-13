@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sushazhi/fnos-logmanager/internal/config"
 )
 
 // SecurityHeaders adds security-related HTTP headers.
@@ -16,7 +17,7 @@ func SecurityHeaders(c *gin.Context) {
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("X-Frame-Options", "SAMEORIGIN")
 	// HSTS is only meaningful on HTTPS responses.
-	if c.Request.TLS != nil {
+	if isHTTPSRequest(c.Request, config.IsGatewayMode()) {
 		c.Header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}
 	c.Header("X-Permitted-Cross-Domain-Policies", "none")
@@ -27,6 +28,16 @@ func SecurityHeaders(c *gin.Context) {
 	c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'")
 
 	c.Next()
+}
+
+// isHTTPSRequest trusts X-Forwarded-Proto only when the server is running
+// behind the fnOS gateway over its configured gateway socket. In standalone
+// mode, forwarded headers are client-controlled and must not enable HSTS.
+func isHTTPSRequest(r *http.Request, trustGatewayHeader bool) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return trustGatewayHeader && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
 func getClientHost(r *http.Request) string {
