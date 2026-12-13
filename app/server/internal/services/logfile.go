@@ -1213,13 +1213,13 @@ func CleanLogFiles(options types.CleanLogOptions) (types.CleanLogResult, error) 
 		}
 
 		if options.Action == "delete" {
-			if err := os.Remove(file); err != nil {
+			if err := DeleteLogFile(file, ""); err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
 			} else {
 				result.Cleaned++
 			}
 		} else if options.Action == "truncate" {
-			if err := os.WriteFile(file, []byte{}, 0644); err != nil {
+			if err := TruncateLogFile(file, ""); err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
 			} else {
 				result.Cleaned++
