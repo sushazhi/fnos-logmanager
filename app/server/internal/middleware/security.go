@@ -28,9 +28,8 @@ func SecurityHeaders(c *gin.Context) {
 	c.Header("X-Download-Options", "noopen")
 	c.Header("X-DNS-Prefetch-Control", "off")
 
-	// fnOS may embed the app through a different port on the same NAS host.
-	// Preserve that integration, but only emit a host after strict validation;
-	// never allow CSP directive injection through a malformed Host header.
+	// Cross-port fnOS embedding is opt-in through the administrator-managed
+	// FNOS_FRAME_ANCESTOR_HOSTS allowlist; the request Host is never trusted.
 	frameAncestors := frameAncestorsForHosts(os.Getenv("FNOS_FRAME_ANCESTOR_HOSTS"), config.IsGatewayMode())
 	c.Header("Content-Security-Policy", fmt.Sprintf("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors %s; base-uri 'self'; form-action 'self'", frameAncestors))
 
@@ -102,16 +101,16 @@ func frameAncestorsForHosts(raw string, gatewayMode bool) string {
 	return strings.Join(ancestors, " ")
 }
 
- // setFrameOptions keeps the legacy header in standalone mode. In gateway mode,
+// setFrameOptions keeps the legacy header in standalone mode. In gateway mode,
  // CSP frame-ancestors is required because SAMEORIGIN also blocks same-host
  // embedding through a different port.
- func setFrameOptions(headers http.Header, gatewayMode bool) {
- 	if gatewayMode {
- 		headers.Del("X-Frame-Options")
- 		return
- 	}
- 	headers.Set("X-Frame-Options", "SAMEORIGIN")
- }
+func setFrameOptions(headers http.Header, gatewayMode bool) {
+	if gatewayMode {
+		headers.Del("X-Frame-Options")
+		return
+	}
+	headers.Set("X-Frame-Options", "SAMEORIGIN")
+}
 
 // isHTTPSRequest trusts X-Forwarded-Proto only when the server is running
 // behind the fnOS gateway over its configured gateway socket. In standalone
