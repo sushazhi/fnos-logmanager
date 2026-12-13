@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"crypto/tls"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -60,5 +61,17 @@ func TestFrameAncestorsForHostSupportsIPv6(t *testing.T) {
 	want := "'self' http://[2001:db8::1]:* https://[2001:db8::1]:*"
 	if got != want {
 		t.Fatalf("unexpected IPv6 frame policy: got %q want %q", got, want)
+	}
+}
+
+func TestSetFrameOptionsRespectsGatewayEmbedding(t *testing.T) {
+	headers := make(http.Header)
+	setFrameOptions(headers, true)
+	if got := headers.Get("X-Frame-Options"); got != "" {
+		t.Fatalf("gateway mode must not emit SAMEORIGIN, got %q", got)
+	}
+	setFrameOptions(headers, false)
+	if got := headers.Get("X-Frame-Options"); got != "SAMEORIGIN" {
+		t.Fatalf("standalone mode must retain SAMEORIGIN, got %q", got)
 	}
 }
