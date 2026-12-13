@@ -420,7 +420,10 @@ func TestRemoveEmptyUninstalledDirs(t *testing.T) {
 	}
 
 	installed := map[string]bool{"myapp": true}
-	removed, nonEmpty := removeEmptyUninstalledDirs([]string{root}, installed)
+	removed, nonEmpty, err := removeEmptyUninstalledDirs([]string{root}, installed)
+	if err != nil {
+		t.Fatalf("removeEmptyUninstalledDirs: %v", err)
+	}
 
 	// ghostapp/logs, ghostapp/empty/nested, and ghostapp/empty.
 	// ghostapp/data is non-empty (db.sqlite), so it and its parent stay.
