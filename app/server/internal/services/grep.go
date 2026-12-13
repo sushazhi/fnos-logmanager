@@ -114,6 +114,23 @@ func scanLogFilesForGrep(dir string) ([]string, error) {
 	return files, nil
 }
 
+// reserveGrepBytes atomically reserves a file's full size before a worker reads it.
+// This prevents concurrent workers from each passing a stale budget check.
+func reserveGrepBytes(counter *atomic.Int64, size, budget int64) bool {
+	if size < 0 {
+		return false
+	}
+	for {
+		current := counter.Load()
+		if current > budget || size > budget-current {
+			return false
+		}
+		if counter.CompareAndSwap(current, current+size) {
+			return true
+		}
+	}
+}
+
 // collectGrepCandidates 枚举参与内容搜索的语料文件。
 func collectGrepCandidates(req *GrepRequest, uid string) ([]grepCandidate, error) {
 	appFilter := strings.ToLower(strings.TrimSpace(req.App))
@@ -395,7 +412,9 @@ func GrepLogs(ctx context.Context, req *GrepRequest, uid string) (*types.GrepRes
 					continue
 				default:
 				}
-				if bytesSeen.Load() > grepTotalBytesBudget {
+				// Reserve the whole file size before reading. A plain Load check
+				// lets several workers pass concurrently and exceed the global budget.
+				if !reserveGrepBytes(&bytesSeen, cf.size, grepTotalBytesBudget) {
 					mu.Lock()
 					outOfBytes = true
 					mu.Unlock()
@@ -403,7 +422,6 @@ func GrepLogs(ctx context.Context, req *GrepRequest, uid string) (*types.GrepRes
 				}
 
 				agg, interrupted := grepOneFile(ctx, cf, matcher, perFileCap)
-				bytesSeen.Add(cf.size)
 
 				mu.Lock()
 				filesChecked++
