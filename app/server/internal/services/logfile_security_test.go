@@ -111,7 +111,7 @@ func TestReadLogFileClampsNegativeOffset(t *testing.T) {
 	defer func() { cfg.LogDirs = oldDirs }()
 
 	logPath := filepath.Join(logDir, "offset.log")
-	if err := os.WriteFile(logPath, []byte("first\\nsecond\\nthird\\n"), 0644); err != nil {
+	if err := os.WriteFile(logPath, []byte("first\nsecond\nthird\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	options := types.ReadLogOptions{Offset: -1, MaxLines: 1}
