@@ -14,29 +14,17 @@ import (
 // SecurityHeaders adds security-related HTTP headers.
 func SecurityHeaders(c *gin.Context) {
 	c.Header("X-Content-Type-Options", "nosniff")
-	c.Header("X-XSS-Protection", "1; mode=block")
 	c.Header("X-Frame-Options", "SAMEORIGIN")
-	c.Header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	// HSTS is only meaningful on HTTPS responses.
+	if c.Request.TLS != nil {
+		c.Header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	}
 	c.Header("X-Permitted-Cross-Domain-Policies", "none")
 	c.Header("X-Download-Options", "noopen")
 	c.Header("X-DNS-Prefetch-Control", "off")
 
-	// CSP header with dynamic frame-ancestors
-	hostBase := getClientHost(c.Request)
-	isIP := isIPAddress(hostBase)
-
-	var frameAncestors string
-	if isIP {
-		frameAncestors = fmt.Sprintf("'self' http://%s:* https://%s:*", hostBase, hostBase)
-	} else {
-		frameAncestors = fmt.Sprintf("'self' https://%s:* http://%s:*", hostBase, hostBase)
-	}
-
-	// script-src uses 'self' only — the SPA bundles all JS into external files, no
-	// inline <script> tags needed at runtime. style-src keeps 'unsafe-inline' because
-	// Vue scoped styles inject inline <style> tags into the DOM.
-	c.Header("Content-Security-Policy",
-		fmt.Sprintf("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors %s; base-uri 'self'; form-action 'self'", frameAncestors))
+	// Never reflect the client-controlled Host header into CSP.
+	c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'")
 
 	c.Next()
 }
