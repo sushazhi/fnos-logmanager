@@ -150,8 +150,12 @@ func collectGrepCandidates(req *GrepRequest, uid string) ([]grepCandidate, error
 			normalized = filepath.Clean(dir)
 		}
 		if _, err := os.Stat(normalized); err != nil {
-			// 目录不存在（存储卷未挂载等），跳过即可。
-			continue
+			// 未挂载的存储卷可以跳过；权限和 I/O 错误必须显式返回，
+			// 否则用户会把不完整搜索误认为没有命中。
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, fmt.Errorf("检查内容搜索目录 %s 失败: %w", normalized, err)
 		}
 		// 用户级 ACL 只在 POSIX 形态下判定。
 		//
@@ -299,7 +303,9 @@ func grepOneFile(ctx context.Context, cf grepCandidate, matcher func(string) boo
 			if errors.Is(readErr, io.EOF) {
 				break
 			}
-			// 读取失败按"该文件已尽力"处理，不当整体错误。
+			// 保留已经找到的命中，但明确标记该文件读取不完整。
+			agg.stat.Skipped = "read-error"
+			agg.stat.Truncated = true
 			break
 		}
 		// 检查点不必每行做一次（原子读+时间比较本身不便宜，长文件可达百万行），
@@ -455,13 +461,16 @@ func GrepLogs(ctx context.Context, req *GrepRequest, uid string) (*types.GrepRes
 	// 只保留有命中的文件用于排序；跳过的文件不占结果位，但单独计数，
 	// 好让「搜不到」和「没法搜」在 UI 上能区分开。
 	hits := make([]grepFileAgg, 0, len(aggs))
+	readErrors := 0
 	for _, a := range aggs {
-		if a.matchesAll > 0 {
-			hits = append(hits, a)
-			continue
-		}
 		if a.stat.Skipped != "" {
 			result.FilesSkipped++
+			if a.stat.Skipped == "read-error" {
+				readErrors++
+			}
+		}
+		if a.matchesAll > 0 {
+			hits = append(hits, a)
 		}
 	}
 	// 命中多的文件排前面，让 UI 先给出"重灾区"。
@@ -519,6 +528,6 @@ func GrepLogs(ctx context.Context, req *GrepRequest, uid string) (*types.GrepRes
 	}
 
 	result.OutOfTime = outOfTime
-	result.Truncated = result.Truncated || outOfTime || outOfBytes || outOfFiles || skippedLarge > 0
+	result.Truncated = result.Truncated || outOfTime || outOfBytes || outOfFiles || skippedLarge > 0 || readErrors > 0
 	return result, nil
 }
