@@ -415,3 +415,46 @@ func TestValidatedBackupRejectsOversizedSnapshotBeforeCopy(t *testing.T) {
 		t.Fatal("oversized compressed input must be rejected before snapshotting")
 	}
 }
+
+
+// TestValidateBackupReaderBoundsDecompressedTrailingData prevents a small
+// compressed archive from expanding into unbounded trailing data after the
+// tar end marker.
+func TestValidateBackupReaderBoundsDecompressedTrailingData(t *testing.T) {
+	archive, err := os.CreateTemp(t.TempDir(), "gzip-trailing-*.tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(archive)
+	tarWriter := tar.NewWriter(gz)
+	if err := tarWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	chunk := []byte(strings.Repeat("x", 64*1024))
+	remaining := restoreMaxArchiveOverhead + 1
+	for remaining > 0 {
+		n := int64(len(chunk))
+		if n > remaining {
+			n = remaining
+		}
+		if _, err := gz.Write(chunk[:n]); err != nil {
+			t.Fatal(err)
+		}
+		remaining -= n
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	input, err := os.Open(archive.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	if err := validateBackupReader(input, 0); err == nil {
+		t.Fatal("validator must reject oversized decompressed trailing data")
+	}
+}
