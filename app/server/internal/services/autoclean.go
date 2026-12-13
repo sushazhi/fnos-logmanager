@@ -209,6 +209,19 @@ func GetCleanRule(id string) (*CleanRule, error) {
 	return &cp, nil
 }
 
+// validateCleanRuleDirs keeps destructive rules within configured log roots.
+// Empty means the configured roots themselves, never an unrestricted filesystem scan.
+func validateCleanRuleDirs(dirs []string) error {
+	allowed := config.Get().LogDirs
+	for _, dir := range dirs {
+		normalized := utils.SafePath(dir)
+		if normalized == "" || !utils.IsAllowedPath(normalized, allowed) {
+			return fmt.Errorf("清理目录不在允许的日志目录范围内: %s", dir)
+		}
+	}
+	return nil
+}
+
 // CreateCleanRule creates a new auto-clean rule.
 func CreateCleanRule(rule CleanRule) (*CleanRule, error) {
 	if globalAutoClean == nil {
@@ -227,6 +240,7 @@ func CreateCleanRule(rule CleanRule) (*CleanRule, error) {
 	if !utils.IsValidAction(rule.Action) {
 		return nil, fmt.Errorf("无效的操作类型: %s", rule.Action)
 	}
+	if err := validateCleanRuleDirs(rule.LogDirs); err != nil { return nil, err }
 
 	rule.ID = fmt.Sprintf("clean_%d", time.Now().UnixNano())
 	// Default a missing Enabled (clients that don't send the field) to true,
@@ -255,6 +269,9 @@ func CreateCleanRule(rule CleanRule) (*CleanRule, error) {
 func UpdateCleanRule(id string, update CleanRule) (*CleanRule, error) {
 	if globalAutoClean == nil {
 		return nil, fmt.Errorf("auto-clean not initialized")
+	}
+	if len(update.LogDirs) > 0 {
+		if err := validateCleanRuleDirs(update.LogDirs); err != nil { return nil, err }
 	}
 
 	globalAutoClean.mu.Lock()
@@ -545,11 +562,11 @@ func executeCleanRule(rule *CleanRule) (types.CleanLogResult, error) {
 	normalizedDirs := make([]string, 0, len(searchDirs))
 	for _, dir := range searchDirs {
 		normalizedDir := utils.SafePath(dir)
-		if normalizedDir == "" {
-			continue
-		}
+		if normalizedDir == "" { return types.CleanLogResult{}, fmt.Errorf("清理目录无效: %s", dir) }
 		normalizedDirs = append(normalizedDirs, normalizedDir)
 	}
+	if err := validateCleanRuleDirs(normalizedDirs); err != nil { return types.CleanLogResult{}, err }
+	if len(normalizedDirs) == 0 { return types.CleanLogResult{}, fmt.Errorf("没有可清理的授权日志目录") }
 
 	if rule.Action == "cleanEmpty" {
 		return cleanEmptyItems(normalizedDirs, matchName, rule.MaxFilesToClean)
