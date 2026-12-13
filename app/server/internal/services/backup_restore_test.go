@@ -2,6 +2,7 @@ package services
 
 import (
 	"archive/tar"
+	"io"
 	"compress/gzip"
 	"os"
 	"path/filepath"
@@ -372,5 +373,23 @@ func TestOpenBackupFileNoFollowRejectsSymlink(t *testing.T) {
 	if f, err := openBackupFileNoFollow(link); err == nil {
 		_ = f.Close()
 		t.Fatal("backup archive symlinks must be rejected")
+	}
+}
+
+func TestValidatedBackupUsesPrivateSnapshot(t *testing.T) {
+	root := t.TempDir()
+	archivePath := buildTestArchive(t, root, []testMember{{name: "backup-t/vol1/@appdata/app/original.log", body: "original snapshot"}})
+	tr, snapshot, err := openValidatedBackupArchive(archivePath, 1024*1024)
+	if err != nil { t.Fatal(err) }
+	defer snapshot.Close()
+
+	// Replacing the source path after validation must not affect the open snapshot.
+	if err := os.WriteFile(archivePath, []byte("replaced source"), 0600); err != nil { t.Fatal(err) }
+	hdr, err := tr.Next()
+	if err != nil { t.Fatal(err) }
+	body, err := io.ReadAll(tr)
+	if err != nil { t.Fatal(err) }
+	if hdr.Name != "backup-t/vol1/@appdata/app/original.log" || string(body) != "original snapshot" {
+		t.Fatalf("snapshot changed after source replacement: header=%q body=%q", hdr.Name, body)
 	}
 }
