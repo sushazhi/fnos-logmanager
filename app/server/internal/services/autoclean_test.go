@@ -61,7 +61,8 @@ func TestMatchCleanFilesDefaultScopeDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	matches, err := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	if err != nil { t.Fatal(err) }
 
 	got := make([]string, 0, len(matches))
 	for _, m := range matches {
@@ -119,7 +120,8 @@ func TestCleanNameMatcherExplicitPattern(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := matchCleanFiles([]string{root}, matchName, 0, 0, 0)
+	matches, err := matchCleanFiles([]string{root}, matchName, 0, 0, 0)
+	if err != nil { t.Fatal(err) }
 	if len(matches) != 1 || filepath.Base(matches[0].Path) != "seed.torrent" {
 		t.Fatalf("explicit pattern should select exactly seed.torrent, got %v", matches)
 	}
@@ -288,7 +290,8 @@ func TestCleanEmptyItemsRemovesOnlyZeroByteLogFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := cleanEmptyItems([]string{root}, matchName, 0)
+	result, err := cleanEmptyItems([]string{root}, matchName, 0)
+	if err != nil { t.Fatal(err) }
 
 	if result.Cleaned != len(zeroFiles) {
 		t.Fatalf("cleaned=%d, want %d (errors: %v)", result.Cleaned, len(zeroFiles), result.Errors)
