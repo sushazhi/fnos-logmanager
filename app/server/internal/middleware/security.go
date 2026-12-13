@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -30,48 +31,76 @@ func SecurityHeaders(c *gin.Context) {
 	// fnOS may embed the app through a different port on the same NAS host.
 	// Preserve that integration, but only emit a host after strict validation;
 	// never allow CSP directive injection through a malformed Host header.
-	frameAncestors := frameAncestorsForHost(c.Request.Host)
+	frameAncestors := frameAncestorsForHosts(os.Getenv("FNOS_FRAME_ANCESTOR_HOSTS"), config.IsGatewayMode())
 	c.Header("Content-Security-Policy", fmt.Sprintf("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors %s; base-uri 'self'; form-action 'self'", frameAncestors))
 
 	c.Next()
 }
 
-// frameAncestorsForHost returns a same-host, any-port frame policy for fnOS
-// gateway embedding. Invalid or untrusted syntax falls back to same-origin only.
-func frameAncestorsForHost(requestHost string) string {
-	host := strings.TrimSpace(requestHost)
-	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
-		host = parsedHost
-	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+// frameAncestorsForHosts accepts only an explicit administrator-managed host
+// allowlist. The request Host header is never trusted as an embedding origin.
+// Values are comma-separated hostnames/IPs (ports are intentionally omitted;
+// the policy permits any port on those explicitly trusted hosts).
+func frameAncestorsForHosts(raw string, gatewayMode bool) string {
+	if !gatewayMode {
+		return "'self'"
 	}
-
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.To4() == nil {
-			host = "[" + ip.String() + "]"
-		} else {
-			host = ip.String()
+	hosts := make(map[string]struct{})
+	for _, item := range strings.Split(raw, ",") {
+		host := strings.TrimSpace(strings.ToLower(item))
+		if host == "" {
+			continue
 		}
-	} else {
-		host = strings.TrimSuffix(strings.ToLower(host), ".")
-		if host == "" || len(host) > 253 {
-			return "'self'"
+		if strings.ContainsAny(host, " /\\\\;:'\"\t\r\n") || strings.Contains(host, "*") {
+			continue
 		}
-		for _, label := range strings.Split(host, ".") {
-			if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-				return "'self'"
+		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+			if ip.To4() == nil {
+				host = "[" + ip.String() + "]"
+			} else {
+				host = ip.String()
 			}
-			for _, r := range label {
-				if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
-					return "'self'"
+		} else {
+			host = strings.TrimSuffix(host, ".")
+			if len(host) > 253 {
+				continue
+			}
+			valid := true
+			for _, label := range strings.Split(host, ".") {
+				if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+					valid = false
+					break
+				}
+				for _, r := range label {
+					if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+						valid = false
+						break
+					}
+				}
+				if !valid {
+					break
 				}
 			}
+			if !valid {
+				continue
+			}
 		}
+		hosts[host] = struct{}{}
 	}
-
-	return "'self' http://" + host + ":* https://" + host + ":*"
+	if len(hosts) == 0 {
+		return "'self'"
+	}
+	ordered := make([]string, 0, len(hosts))
+	for host := range hosts {
+		ordered = append(ordered, host)
+	}
+	sort.Strings(ordered)
+	ancestors := []string{"'self'"}
+	for _, host := range ordered {
+		ancestors = append(ancestors, "http://"+host+":*", "https://"+host+":*")
+	}
+	return strings.Join(ancestors, " ")
 }
-
 
  // setFrameOptions keeps the legacy header in standalone mode. In gateway mode,
  // CSP frame-ancestors is required because SAMEORIGIN also blocks same-host
