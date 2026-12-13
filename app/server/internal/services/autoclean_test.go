@@ -94,7 +94,8 @@ func TestMatchCleanFilesDefaultScopeTruncateExcludesArchives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	matches, err := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	if err != nil { t.Fatal(err) }
 
 	for _, m := range matches {
 		if isArchiveFile(filepath.Base(m.Path)) {
@@ -138,7 +139,8 @@ func TestExecuteCleanMatchesDeleteKeepsUserData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	matches, err := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	if err != nil { t.Fatal(err) }
 	result := executeCleanMatches(matches, "delete", 0)
 
 	if result.Cleaned != len(matches) || len(result.Errors) != 0 {
@@ -165,7 +167,8 @@ func TestExecuteCleanMatchesTruncatePreservesArchives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	matches, err := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	if err != nil { t.Fatal(err) }
 	result := executeCleanMatches(matches, "truncate", 0)
 
 	if result.Cleaned != len(matches) || len(result.Errors) != 0 {
@@ -198,7 +201,8 @@ func TestExecuteCleanMatchesMaxFilesCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	matches, err := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	if err != nil { t.Fatal(err) }
 	if len(matches) < 2 {
 		t.Fatalf("need at least 2 matches, got %d", len(matches))
 	}
@@ -328,7 +332,8 @@ func TestCleanEmptyItemsExplicitPatternWidensScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := cleanEmptyItems([]string{root}, matchName, 0)
+	result, err := cleanEmptyItems([]string{root}, matchName, 0)
+	if err != nil { t.Fatal(err) }
 
 	if result.Cleaned != 1 {
 		t.Fatalf("cleaned=%d, want 1 (errors: %v)", result.Cleaned, result.Errors)
@@ -368,7 +373,8 @@ func TestCleanEmptyItemsSkipsInstalledAppsFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := cleanEmptyItems([]string{root}, matchName, 0)
+	result, err := cleanEmptyItems([]string{root}, matchName, 0)
+	if err != nil { t.Fatal(err) }
 
 	// ghostapp/empty.log + plain.log (files) + ghostapp/emptydir + ghostapp
 	// (dirs, cascaded once their contents emptied)
