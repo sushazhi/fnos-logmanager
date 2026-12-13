@@ -2,8 +2,8 @@ package services
 
 import (
 	"archive/tar"
-	"io"
 	"compress/gzip"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,10 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/sushazhi/fnos-logmanager/internal/config"
 	"github.com/sushazhi/fnos-logmanager/internal/types"
+	"golang.org/x/sys/unix"
 )
 
 func TestMapTarMember(t *testing.T) {
@@ -380,11 +379,15 @@ func TestValidatedBackupUsesPrivateSnapshot(t *testing.T) {
 	root := t.TempDir()
 	archivePath := buildTestArchive(t, root, []testMember{{name: "backup-t/vol1/@appdata/app/original.log", body: "original snapshot"}})
 	tr, snapshot, err := openValidatedBackupArchive(archivePath, 1024*1024)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer snapshot.Close()
 
 	// Replacing the source path after validation must not affect the open snapshot.
-	if err := os.WriteFile(archivePath, []byte("replaced source"), 0600); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(archivePath, []byte("replaced source"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	hdr, err := tr.Next()
 	if err != nil { t.Fatal(err) }
 	body, err := io.ReadAll(tr)
@@ -401,8 +404,13 @@ func TestValidatedBackupRejectsOversizedSnapshotBeforeCopy(t *testing.T) {
 	f, err := os.Create(archivePath)
 	if err != nil { t.Fatal(err) }
 	// Sparse file keeps the test cheap while exercising the pre-copy size gate.
-	if err := f.Truncate(restoreMaxArchiveOverhead + 2); err != nil { _ = f.Close(); t.Fatal(err) }
-	if err := f.Close(); err != nil { t.Fatal(err) }
+	if err := f.Truncate(restoreMaxArchiveOverhead + 2); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := openValidatedBackupArchive(archivePath, 1); err == nil {
 		t.Fatal("oversized compressed input must be rejected before snapshotting")
 	}
