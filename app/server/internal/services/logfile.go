@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -20,6 +21,7 @@ import (
 	"github.com/sushazhi/fnos-logmanager/internal/notify"
 	"github.com/sushazhi/fnos-logmanager/internal/types"
 	"github.com/sushazhi/fnos-logmanager/internal/utils"
+	"golang.org/x/sys/unix"
 )
 
 // Log extensions to consider as log files
@@ -719,86 +721,83 @@ func countLinesInContent(s string) int {
 	return n
 }
 
-// ReadLogFile reads content from a log file.
+// openUserLogParent pins an authorized parent directory and returns its leaf.
+func openUserLogParent(uid, filePath string) (int, string, error) {
+	normalized := utils.SafePath(filePath)
+	if normalized == "" || !IsAllowedPathForUser(uid, filePath) { return -1, "", fmt.Errorf("不允许访问此文件") }
+	roots := append([]string{}, config.Get().LogDirs...)
+	roots = append(roots, UserAuthorizedDirs(uid)...)
+	for _, root := range roots {
+		root = utils.SafePath(root)
+		if root == "" { continue }
+		rel, err := filepath.Rel(root, normalized)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) { continue }
+		fd, err := openRestoreDir(filepath.Dir(normalized), false)
+		if err != nil { return -1, "", err }
+		return fd, filepath.Base(normalized), nil
+	}
+	return -1, "", fmt.Errorf("不允许访问此文件")
+}
+
+func openUserLogFile(uid, filePath string, flags int) (*os.File, int, string, error) {
+	parentFD, leaf, err := openUserLogParent(uid, filePath)
+	if err != nil { return nil, -1, "", err }
+	fd, err := unix.Openat(parentFD, leaf, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil { _ = unix.Close(parentFD); return nil, -1, "", err }
+	f := os.NewFile(uintptr(fd), filePath)
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = f.Close(); _ = unix.Close(parentFD)
+		if err != nil { return nil, -1, "", err }
+		return nil, -1, "", fmt.Errorf("不是有效的常规文件")
+	}
+	return f, parentFD, leaf, nil
+}
+
+// ReadLogFile reads content through a no-follow descriptor pinned to an
+// authorized directory, avoiding a path re-open after validation.
 func ReadLogFile(filePath string, options types.ReadLogOptions, uid string) (types.ReadLogResult, error) {
-	normalizedPath := utils.SafePath(filePath)
-	if normalizedPath == "" || !IsAllowedPathForUser(uid, filePath) {
-		return types.ReadLogResult{}, fmt.Errorf("不允许访问此文件")
-	}
-
-	info, err := os.Stat(normalizedPath)
-	if err != nil {
-		return types.ReadLogResult{}, err
-	}
-	if info.IsDir() {
-		return types.ReadLogResult{}, fmt.Errorf("不是有效的文件")
-	}
-
+	f, parentFD, _, err := openUserLogFile(uid, filePath, unix.O_RDONLY)
+	if err != nil { return types.ReadLogResult{}, err }
+	defer f.Close()
+	defer unix.Close(parentFD)
+	info, err := f.Stat()
+	if err != nil { return types.ReadLogResult{}, err }
 	maxLines := options.MaxLines
-	if maxLines <= 0 {
-		maxLines = config.Get().LogFile.MaxPreviewLines
-	}
+	if maxLines <= 0 { maxLines = config.Get().LogFile.MaxPreviewLines }
 	maxPreviewBytes := config.Get().LogFile.MaxPreviewBytes
-
-	// Small file: read entirely into memory
 	if info.Size() <= maxPreviewBytes {
-		data, err := os.ReadFile(normalizedPath)
-		if err != nil {
-			return types.ReadLogResult{}, err
-		}
-
+		data, err := io.ReadAll(io.LimitReader(f, maxPreviewBytes+1))
+		if err != nil { return types.ReadLogResult{}, err }
 		content := string(data)
 		allLines := strings.Split(content, "\n")
 		totalLines := countLinesInContent(content)
-
 		var selectedLines []string
 		var truncated bool
-
 		if options.Tail {
 			start := 0
-			if totalLines > maxLines {
-				start = totalLines - maxLines
-				truncated = true
-			}
+			if totalLines > maxLines { start = totalLines-maxLines; truncated = true }
 			selectedLines = allLines[start:]
 		} else {
-			end := options.Offset + maxLines
-			if end > totalLines {
-				end = totalLines
-			}
-			if options.Offset < totalLines {
-				selectedLines = allLines[options.Offset:end]
-			}
-			if end < totalLines {
-				truncated = true
-			}
+			end := options.Offset+maxLines
+			if end > totalLines { end = totalLines }
+			if options.Offset < totalLines { selectedLines = allLines[options.Offset:end] }
+			if end < totalLines { truncated = true }
 		}
-
-		return types.ReadLogResult{
-			Content:       strings.Join(selectedLines, "\n"),
-			TotalLines:    totalLines,
-			Size:          info.Size(),
-			SizeFormatted: utils.FormatBytes(info.Size()),
-			Truncated:     truncated,
-			HasMore:       truncated,
-		}, nil
+		return types.ReadLogResult{Content: utils.FilterSensitiveInfo(strings.Join(selectedLines, "\n")), TotalLines: totalLines, Size: info.Size(), SizeFormatted: utils.FormatBytes(info.Size()), Truncated: truncated, HasMore: truncated}, nil
 	}
-
-	// Large file: stream read
-	return readLargeFileStreaming(normalizedPath, options, info.Size())
+	return readLargeFileStreaming(f, options, info.Size())
 }
 
-func readLargeFileStreaming(filePath string, options types.ReadLogOptions, fileSize int64) (types.ReadLogResult, error) {
+func readLargeFileStreaming(f *os.File, options types.ReadLogOptions, fileSize int64) (types.ReadLogResult, error) {
 	maxLines := options.MaxLines
 	if maxLines <= 0 {
 		maxLines = config.Get().LogFile.MaxPreviewLines
 	}
 
-	f, err := os.Open(filePath)
-	if err != nil {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return types.ReadLogResult{}, err
 	}
-	defer f.Close()
 
 	// FIX(bug 20): bufio.Scanner hard-caps a single line at its max buffer
 	// (1 MiB); an over-long line makes Scan() return false (ErrTooLong) and the
@@ -853,54 +852,22 @@ func readLargeFileStreaming(filePath string, options types.ReadLogOptions, fileS
 	}, nil
 }
 
-// TruncateLogFile empties a log file.
+// TruncateLogFile empties a regular log file without following symlinks.
 func TruncateLogFile(filePath string, uid string) error {
-	normalizedPath := utils.SafePath(filePath)
-	if normalizedPath == "" || !IsAllowedPathForUser(uid, filePath) {
-		return fmt.Errorf("不允许访问此文件")
-	}
-
-	info, err := os.Stat(normalizedPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("文件不存在")
-		}
-		return err
-	}
-	if info.IsDir() {
-		return fmt.Errorf("不能清空目录")
-	}
-
-	// Re-validate after Stat to prevent TOCTOU (symlink substitution between
-	// the initial check and the write operation).
-	if !IsAllowedPathForUser(uid, normalizedPath) {
-		return fmt.Errorf("不允许访问此文件")
-	}
-
-	return os.WriteFile(normalizedPath, []byte{}, 0644)
+	f, parentFD, _, err := openUserLogFile(uid, filePath, unix.O_WRONLY)
+	if err != nil { return err }
+	defer unix.Close(parentFD)
+	defer f.Close()
+	return unix.Ftruncate(int(f.Fd()), 0)
 }
 
-// DeleteLogFile deletes a log file.
+// DeleteLogFile removes a regular log file relative to a pinned parent directory.
 func DeleteLogFile(filePath string, uid string) error {
-	normalizedPath := utils.SafePath(filePath)
-	if normalizedPath == "" || !IsAllowedPathForUser(uid, filePath) {
-		return fmt.Errorf("不允许访问此文件")
-	}
-
-	info, err := os.Stat(normalizedPath)
-	if err != nil {
-		return err
-	}
-	if info.IsDir() {
-		return fmt.Errorf("不能删除目录")
-	}
-
-	// Re-validate after Stat (TOCTOU protection).
-	if !IsAllowedPathForUser(uid, normalizedPath) {
-		return fmt.Errorf("不允许访问此文件")
-	}
-
-	return os.Remove(normalizedPath)
+	f, parentFD, leaf, err := openUserLogFile(uid, filePath, unix.O_RDONLY)
+	if err != nil { return err }
+	_ = f.Close()
+	defer unix.Close(parentFD)
+	return unix.Unlinkat(parentFD, leaf, 0)
 }
 
 // GetDirInfo computes DirInfo (exists, log/archive counts, total size) for a single path.
