@@ -361,8 +361,8 @@ func (h *NotifyHub) CloseAll() {
 	defer h.mu.Unlock()
 
 	for _, client := range h.clients {
-		client.ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1001, "Server shutting down"))
-		client.ws.Close()
+		// Closing the queue wakes writePump, which owns all WebSocket writes.
+		// Avoid a concurrent CloseMessage write from the shutdown goroutine.
 		client.closeSend()
 	}
 	h.clients = make(map[*websocket.Conn]*NotifyClient)
