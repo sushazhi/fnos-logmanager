@@ -392,7 +392,7 @@ func pollLogFile(client *logStreamClient) {
 		}
 
 		buf := make([]byte, readSize)
-		n, err := f.ReadAt(buf, client.lastSize)
+		n, _ := f.ReadAt(buf, client.lastSize)
 		if n == 0 {
 			// Nothing read (e.g. file shrank between stat and open) — do not
 			// advance lastSize, just retry next poll.
