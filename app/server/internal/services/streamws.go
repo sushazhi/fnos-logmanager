@@ -81,48 +81,36 @@ func (t *wsConnTracker) release(ip string) {
 	}
 }
 
-// wsConnCount is a per-IP connection counter using atomic.
+// wsConnCount tracks active connections per IP. Keep the check and increment
+// under one lock so rejected upgrades never consume a slot and concurrent
+// disconnects cannot delete a newly-created counter.
 type wsConnCount struct {
 	mu     sync.Mutex
-	counts map[string]*atomicInt
+	counts map[string]int
 	max    int
 }
 
-type atomicInt struct {
-	v int32
-}
-
 func newWSConnCount(max int) *wsConnCount {
-	return &wsConnCount{
-		counts: make(map[string]*atomicInt),
-		max:    max,
-	}
+	return &wsConnCount{counts: make(map[string]int), max: max}
 }
 
 func (w *wsConnCount) inc(ip string) bool {
 	w.mu.Lock()
-	a, ok := w.counts[ip]
-	if !ok {
-		a = &atomicInt{}
-		w.counts[ip] = a
+	defer w.mu.Unlock()
+	if w.counts[ip] >= w.max {
+		return false
 	}
-	w.mu.Unlock()
-	n := atomic.AddInt32(&a.v, 1)
-	return int(n) <= w.max
+	w.counts[ip]++
+	return true
 }
 
 func (w *wsConnCount) dec(ip string) {
 	w.mu.Lock()
-	a, ok := w.counts[ip]
-	w.mu.Unlock()
-	if !ok {
-		return
-	}
-	n := atomic.AddInt32(&a.v, -1)
-	if n <= 0 {
-		w.mu.Lock()
+	defer w.mu.Unlock()
+	if count := w.counts[ip]; count <= 1 {
 		delete(w.counts, ip)
-		w.mu.Unlock()
+	} else {
+		w.counts[ip] = count - 1
 	}
 }
 
