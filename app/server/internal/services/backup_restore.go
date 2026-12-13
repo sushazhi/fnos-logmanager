@@ -197,17 +197,19 @@ func PreviewBackup(backupPath string, maxEntries int) (*types.BackupPreview, err
 		Entries:    []types.BackupPreviewEntry{},
 	}
 
-	for seen := 0; ; seen++ {
-		if seen >= restoreMaxMembers {
-			preview.Truncated = true
-			break
-		}
+	seen := 0
+	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return nil, fmt.Errorf("读取归档失败: %w", err)
+		}
+		seen++
+		if seen > restoreMaxMembers {
+			preview.Truncated = true
+			break
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
@@ -283,11 +285,8 @@ func RestoreBackup(backupPath string, opts types.RestoreOptions) (*types.Restore
 	}
 
 	var totalBytes int64
-	for seen := 0; ; seen++ {
-		if seen >= restoreMaxMembers {
-			result.Errors = append(result.Errors, "归档成员数超过上限，已中止")
-			break
-		}
+	seen := 0
+	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
@@ -295,6 +294,11 @@ func RestoreBackup(backupPath string, opts types.RestoreOptions) (*types.Restore
 		if err != nil {
 			result.Failed++
 			result.Errors = append(result.Errors, fmt.Sprintf("读取归档失败: %v", err))
+			break
+		}
+		seen++
+		if seen > restoreMaxMembers {
+			result.Errors = append(result.Errors, "归档成员数超过上限，已中止")
 			break
 		}
 		if hdr.Typeflag != tar.TypeReg {
