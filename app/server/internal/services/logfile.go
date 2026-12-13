@@ -823,7 +823,7 @@ func readLargeFileStreaming(f *os.File, options types.ReadLogOptions, fileSize i
 	if options.Tail {
 		truncated = len(lineBuffer) < totalLines
 	} else {
-		truncated = (options.Offset + maxLines) < totalLines
+		truncated = options.Offset < totalLines && maxLines < totalLines-options.Offset
 	}
 
 	return types.ReadLogResult{
