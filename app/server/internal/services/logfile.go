@@ -632,82 +632,42 @@ func GetLogStats() (types.LogStats, error) {
 // Caller MUST have already validated the path (e.g. verified it is a regular file
 // opened by a process via /proc/<pid>/fd). Performs symlink and regular-file checks.
 func ReadLogFileAt(filePath string, options types.ReadLogOptions) (types.ReadLogResult, error) {
-	normalizedPath := utils.SafePath(filePath)
-	if normalizedPath == "" {
-		return types.ReadLogResult{}, fmt.Errorf("不允许访问此文件")
-	}
-	// 拒绝符号链接，防止指向任意文件
-	if utils.IsSymlinkPath(normalizedPath) {
-		return types.ReadLogResult{}, fmt.Errorf("不允许通过符号链接读取")
-	}
-
-	info, err := os.Stat(normalizedPath)
-	if err != nil {
-		return types.ReadLogResult{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return types.ReadLogResult{}, fmt.Errorf("不是有效的常规文件")
-	}
+	normalized := utils.SafePath(filePath)
+	if normalized == "" { return types.ReadLogResult{}, fmt.Errorf("不允许访问此文件") }
+	parentFD, err := openRestoreDir(filepath.Dir(normalized), false)
+	if err != nil { return types.ReadLogResult{}, err }
+	defer unix.Close(parentFD)
+	fd, err := unix.Openat(parentFD, filepath.Base(normalized), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil { return types.ReadLogResult{}, err }
+	f := os.NewFile(uintptr(fd), normalized)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil { return types.ReadLogResult{}, err }
+	if !info.Mode().IsRegular() { return types.ReadLogResult{}, fmt.Errorf("不是有效的常规文件") }
 
 	maxLines := options.MaxLines
-	if maxLines <= 0 {
-		maxLines = config.Get().LogFile.MaxPreviewLines
-	}
+	if maxLines <= 0 { maxLines = config.Get().LogFile.MaxPreviewLines }
 	maxPreviewBytes := config.Get().LogFile.MaxPreviewBytes
-
-	// Small file: read entirely into memory
 	if info.Size() <= maxPreviewBytes {
-		data, err := os.ReadFile(normalizedPath)
-		if err != nil {
-			return types.ReadLogResult{}, err
-		}
-
+		data, err := io.ReadAll(io.LimitReader(f, maxPreviewBytes+1))
+		if err != nil { return types.ReadLogResult{}, err }
 		content := string(data)
 		allLines := strings.Split(content, "\n")
-		// FIX(bug 21): report a line count consistent with the streaming path.
-		// strings.Split includes a phantom trailing empty element when the file
-		// ends with "\n" (e.g. "a\nb\n" -> ["a","b",""]), and an empty file counts
-		// as 1. Normalize so empty file = 0 and a trailing newline is not a line.
 		totalLines := countLinesInContent(content)
-
 		var selectedLines []string
 		var truncated bool
-
 		if options.Tail {
 			start := 0
-			if totalLines > maxLines {
-				start = totalLines - maxLines
-				truncated = true
-			}
+			if totalLines > maxLines { start = totalLines-maxLines; truncated = true }
 			selectedLines = allLines[start:]
 		} else {
-			end := options.Offset + maxLines
-			if end > totalLines {
-				end = totalLines
-			}
-			if options.Offset < totalLines {
-				selectedLines = allLines[options.Offset:end]
-			}
-			if end < totalLines {
-				truncated = true
-			}
+			end := options.Offset+maxLines
+			if end > totalLines { end = totalLines }
+			if options.Offset < totalLines { selectedLines = allLines[options.Offset:end] }
+			if end < totalLines { truncated = true }
 		}
-
-		return types.ReadLogResult{
-			Content:       utils.FilterSensitiveInfo(strings.Join(selectedLines, "\n")),
-			TotalLines:    totalLines,
-			Size:          info.Size(),
-			SizeFormatted: utils.FormatBytes(info.Size()),
-			Truncated:     truncated,
-			HasMore:       truncated,
-		}, nil
+		return types.ReadLogResult{Content: utils.FilterSensitiveInfo(strings.Join(selectedLines, "\n")), TotalLines: totalLines, Size: info.Size(), SizeFormatted: utils.FormatBytes(info.Size()), Truncated: truncated, HasMore: truncated}, nil
 	}
-
-	// Large file: stream read. This helper is used only by the internal
-	// already-authorized /proc-fd reader; open once and stream from that handle.
-	f, err := os.Open(normalizedPath)
-	if err != nil { return types.ReadLogResult{}, err }
-	defer f.Close()
 	return readLargeFileStreaming(f, options, info.Size())
 }
 
