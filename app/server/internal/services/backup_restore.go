@@ -84,7 +84,13 @@ func safeRestoreTarget(target string, allowedDirs []string) bool {
 		}
 		info, err := os.Lstat(cur)
 		if err != nil {
-			break
+			// A missing component is expected for a new restore target. Any
+			// other error (permission, I/O, stale mount) means we cannot prove
+			// the path is safe, so fail closed instead of continuing.
+			if os.IsNotExist(err) {
+				break
+			}
+			return false
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return false
