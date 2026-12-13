@@ -231,10 +231,13 @@ func RestoreBackup(backupPath string, opts types.RestoreOptions) (*types.Restore
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		if totalBytes+hdr.Size > maxTotal {
+		if hdr.Size < 0 || hdr.Size > maxTotal-totalBytes {
 			result.Errors = append(result.Errors, "恢复内容超过大小限制，已中止")
 			break
 		}
+		// Count every regular member, including skipped/failed targets. Otherwise
+		// an archive can bypass the limit by filling it with disallowed entries.
+		totalBytes += hdr.Size
 
 		target, ok := mapTarMember(hdr.Name)
 		if !ok {
@@ -264,17 +267,26 @@ func RestoreBackup(backupPath string, opts types.RestoreOptions) (*types.Restore
 			result.Errors = append(result.Errors, target+": "+err.Error())
 			continue
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+		// Write beside the destination and publish only after a complete copy.
+		// This prevents a crash or truncated archive from leaving a partial log.
+		tmp, err := os.CreateTemp(filepath.Dir(target), ".logmanager-restore-*")
 		if err != nil {
 			result.Failed++
-			addDetail(target, "failed", "写入失败: "+err.Error())
+			addDetail(target, "failed", "创建临时文件失败: "+err.Error())
 			result.Errors = append(result.Errors, target+": "+err.Error())
 			continue
 		}
-		_, copyErr := io.CopyN(out, tr, hdr.Size)
-		closeErr := out.Close()
+		tmpName := tmp.Name()
+		copyErr := func() error {
+			if err := tmp.Chmod(0644); err != nil {
+				return err
+			}
+			_, err := io.CopyN(tmp, tr, hdr.Size)
+			return err
+		}()
+		closeErr := tmp.Close()
 		if copyErr != nil || closeErr != nil {
-			_ = os.Remove(target)
+			_ = os.Remove(tmpName)
 			result.Failed++
 			msg := "写入失败"
 			if copyErr != nil {
@@ -287,9 +299,24 @@ func RestoreBackup(backupPath string, opts types.RestoreOptions) (*types.Restore
 			continue
 		}
 
+		if opts.Overwrite {
+			err = os.Rename(tmpName, target)
+		} else {
+			// Link is atomic and fails if another process created the target
+			// after the earlier existence check.
+			err = os.Link(tmpName, target)
+			_ = os.Remove(tmpName)
+		}
+		if err != nil {
+			_ = os.Remove(tmpName)
+			result.Failed++
+			addDetail(target, "failed", "发布恢复文件失败: "+err.Error())
+			result.Errors = append(result.Errors, target+": "+err.Error())
+			continue
+		}
+
 		result.Restored++
 		addDetail(target, "restored", "")
-		totalBytes += hdr.Size
 	}
 
 	return result, nil
