@@ -794,6 +794,9 @@ func readLargeFileStreaming(f *os.File, options types.ReadLogOptions, fileSize i
 			}
 		}
 		if err != nil {
+			if err != io.EOF {
+				return types.ReadLogResult{}, fmt.Errorf("读取日志文件失败: %w", err)
+			}
 			break
 		}
 	}
