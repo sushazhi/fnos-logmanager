@@ -645,8 +645,11 @@ func cleanEmptyItems(dirs []string, matchName func(string) bool, maxFiles int) (
 		return result, nil
 	}
 
-	removed, _ := removeEmptyUninstalledDirs(dirs, installedSet)
+	removed, _, err := removeEmptyUninstalledDirs(dirs, installedSet)
 	result.Cleaned += removed
+	if err != nil {
+		return result, err
+	}
 	return result, nil
 }
 
