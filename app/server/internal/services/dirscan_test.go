@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"sync/atomic"
 	"time"
 )
 
@@ -186,5 +187,45 @@ func TestScanDirResultDoesNotCacheIncompleteInventory(t *testing.T) {
 	}
 	if len(second.LogFiles) != 1 {
 		t.Fatalf("recovered scan found %d logs, want 1", len(second.LogFiles))
+	}
+}
+
+func TestScanDirResultInvalidationDoesNotPublishStaleInflightResult(t *testing.T) {
+	root := scanTestDir(t)
+	originalWalk := dirScanWalk
+	defer func() { dirScanWalk = originalWalk }()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	dirScanWalk = func(string) *dirScanResult {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+			return &dirScanResult{Exists: true, LogFiles: []string{"stale.log"}}
+		}
+		return &dirScanResult{Exists: true, LogFiles: []string{"fresh.log"}}
+	}
+
+	InvalidateDirScanCache()
+	firstDone := make(chan *dirScanResult, 1)
+	go func() { firstDone <- ScanDirResult(root) }()
+	<-started
+
+	// Invalidation must allow a new-generation scan to start even while the
+	// previous generation is still running.
+	InvalidateDirScanCache()
+	fresh := ScanDirResult(root)
+	if len(fresh.LogFiles) != 1 || fresh.LogFiles[0] != "fresh.log" {
+		t.Fatalf("new-generation scan = %v, want fresh.log", fresh.LogFiles)
+	}
+
+	close(release)
+	first := <-firstDone
+	if len(first.LogFiles) != 1 || first.LogFiles[0] != "fresh.log" {
+		t.Fatalf("caller waiting on stale scan received %v, want fresh.log", first.LogFiles)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("walk calls = %d, want 2", got)
 	}
 }
