@@ -50,7 +50,7 @@ func frameAncestorsForHosts(raw string, gatewayMode bool) string {
 		if host == "" {
 			continue
 		}
-		if strings.ContainsAny(host, " /\\\\;:'\"\t\r\n") || strings.Contains(host, "*") {
+		if strings.ContainsAny(host, " /\\\\;'\"\t\r\n") || strings.Contains(host, "*") {
 			continue
 		}
 		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
