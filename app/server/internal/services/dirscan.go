@@ -151,7 +151,15 @@ func walkDirForLogs(normalizedDir string) *dirScanResult {
 	result := &dirScanResult{}
 
 	info, err := os.Stat(normalizedDir)
-	if err != nil || !info.IsDir() {
+	if os.IsNotExist(err) {
+		return result
+	}
+	if err != nil {
+		result.Err = fmt.Errorf("读取目录 %s 失败: %w", normalizedDir, err)
+		return result
+	}
+	if !info.IsDir() {
+		result.Err = fmt.Errorf("扫描路径不是目录: %s", normalizedDir)
 		return result
 	}
 	result.Exists = true
@@ -172,7 +180,7 @@ func walkDirForLogs(normalizedDir string) *dirScanResult {
 			return nil
 		}
 		if len(result.LogFiles)+len(result.ArchiveFiles) >= findFilesHardCap {
-			return filepath.SkipDir
+			return fmt.Errorf("目录扫描超过安全上限 %d", findFilesHardCap)
 		}
 
 		name := d.Name()
@@ -182,12 +190,12 @@ func walkDirForLogs(normalizedDir string) *dirScanResult {
 			return nil
 		}
 
-		size := int64(0)
-		var modTime time.Time
-		if fileInfo, infoErr := d.Info(); infoErr == nil {
-			size = fileInfo.Size()
-			modTime = fileInfo.ModTime()
+		fileInfo, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
 		}
+		size := fileInfo.Size()
+		modTime := fileInfo.ModTime()
 		if result.fileMeta == nil {
 			result.fileMeta = make(map[string]dirFileMeta)
 		}
