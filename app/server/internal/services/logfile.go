@@ -632,6 +632,9 @@ func GetLogStats() (types.LogStats, error) {
 // Caller MUST have already validated the path (e.g. verified it is a regular file
 // opened by a process via /proc/<pid>/fd). Performs symlink and regular-file checks.
 func ReadLogFileAt(filePath string, options types.ReadLogOptions) (types.ReadLogResult, error) {
+	if options.Offset < 0 {
+		options.Offset = 0
+	}
 	normalized := utils.SafePath(filePath)
 	if normalized == "" { return types.ReadLogResult{}, fmt.Errorf("不允许访问此文件") }
 	parentFD, err := openRestoreDir(filepath.Dir(normalized), false)
@@ -661,9 +664,13 @@ func ReadLogFileAt(filePath string, options types.ReadLogOptions) (types.ReadLog
 			if totalLines > maxLines { start = totalLines-maxLines; truncated = true }
 			selectedLines = allLines[start:]
 		} else {
-			end := options.Offset+maxLines
-			if end > totalLines { end = totalLines }
-			if options.Offset < totalLines { selectedLines = allLines[options.Offset:end] }
+			end := totalLines
+			if options.Offset < totalLines {
+				if maxLines < totalLines-options.Offset {
+					end = options.Offset + maxLines
+				}
+				selectedLines = allLines[options.Offset:end]
+			}
 			if end < totalLines { truncated = true }
 		}
 		return types.ReadLogResult{Content: utils.FilterSensitiveInfo(strings.Join(selectedLines, "\n")), TotalLines: totalLines, Size: info.Size(), SizeFormatted: utils.FormatBytes(info.Size()), Truncated: truncated, HasMore: truncated}, nil
@@ -721,6 +728,9 @@ func openUserLogFile(uid, filePath string, flags int) (*os.File, int, string, er
 // ReadLogFile reads content through a no-follow descriptor pinned to an
 // authorized directory, avoiding a path re-open after validation.
 func ReadLogFile(filePath string, options types.ReadLogOptions, uid string) (types.ReadLogResult, error) {
+	if options.Offset < 0 {
+		options.Offset = 0
+	}
 	f, parentFD, _, err := openUserLogFile(uid, filePath, unix.O_RDONLY)
 	if err != nil { return types.ReadLogResult{}, err }
 	defer f.Close()
@@ -743,9 +753,13 @@ func ReadLogFile(filePath string, options types.ReadLogOptions, uid string) (typ
 			if totalLines > maxLines { start = totalLines-maxLines; truncated = true }
 			selectedLines = allLines[start:]
 		} else {
-			end := options.Offset+maxLines
-			if end > totalLines { end = totalLines }
-			if options.Offset < totalLines { selectedLines = allLines[options.Offset:end] }
+			end := totalLines
+			if options.Offset < totalLines {
+				if maxLines < totalLines-options.Offset {
+					end = options.Offset + maxLines
+				}
+				selectedLines = allLines[options.Offset:end]
+			}
 			if end < totalLines { truncated = true }
 		}
 		return types.ReadLogResult{Content: utils.FilterSensitiveInfo(strings.Join(selectedLines, "\n")), TotalLines: totalLines, Size: info.Size(), SizeFormatted: utils.FormatBytes(info.Size()), Truncated: truncated, HasMore: truncated}, nil
@@ -754,6 +768,9 @@ func ReadLogFile(filePath string, options types.ReadLogOptions, uid string) (typ
 }
 
 func readLargeFileStreaming(f *os.File, options types.ReadLogOptions, fileSize int64) (types.ReadLogResult, error) {
+	if options.Offset < 0 {
+		options.Offset = 0
+	}
 	maxLines := options.MaxLines
 	if maxLines <= 0 {
 		maxLines = config.Get().LogFile.MaxPreviewLines
