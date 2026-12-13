@@ -222,3 +222,27 @@ func TestPreviewAndRestoreBackup(t *testing.T) {
 		}
 	})
 }
+
+
+// TestSafeRestoreTargetRejectsSymlinkParents ensures existing symlink path
+// components are rejected before a restore attempts to create or publish files.
+func TestSafeRestoreTargetRejectsSymlinkParents(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("restore paths are POSIX-oriented")
+	}
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	if err := os.MkdirAll(realDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(root, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if safeRestoreTarget(filepath.Join(linkDir, "new.log"), []string{root}) {
+		t.Fatal("restore target below a symlink parent must be rejected")
+	}
+	if !safeRestoreTarget(filepath.Join(realDir, "new.log"), []string{root}) {
+		t.Fatal("ordinary missing leaf below an allowed directory should be accepted")
+	}
+}
