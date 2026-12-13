@@ -1169,6 +1169,11 @@ func CleanLogFiles(options types.CleanLogOptions) (types.CleanLogResult, error) 
 		cutoffTime = time.Now().AddDate(0, 0, -*options.Days)
 	}
 
+	// Inventory every configured directory before changing anything. If a later
+	// scan fails, abort with zero files modified rather than partially cleaning
+	// earlier directories and reporting an incomplete operation.
+	var filesToClean []string
+	seen := make(map[string]struct{})
 	for _, dir := range config.Get().LogDirs {
 		normalizedDir := utils.SafePath(dir)
 		if normalizedDir == "" {
@@ -1181,17 +1186,8 @@ func CleanLogFiles(options types.CleanLogOptions) (types.CleanLogResult, error) 
 		files, err := findFiles(normalizedDir, func(name string) bool {
 			switch {
 			case options.Action == "delete":
-				// "删除" always removes both live logs and compressed archives,
-				// regardless of whether a day cutoff is set. Previously the
-				// no-days branch only matched .log files, so "删除全部" silently
-				// left every archive behind while the dated delete removed them.
 				return isArchiveFile(name) || isLogFile(name)
 			case options.Action == "truncate" && options.Days != nil:
-				// FIX(bug 4): "清空 + 按天数" must truncate the live log FILES
-				// older than the cutoff, never the compressed archives.
-				// Truncating a .gz/.zip to 0 bytes corrupts the archive while
-				// leaving every .log untouched. Archives are already size-bounded
-				// and are removed via the delete action, so exclude them here.
 				return isLogFile(name) && !isArchiveFile(name)
 			case options.Days != nil:
 				return isArchiveFile(name)
@@ -1200,41 +1196,42 @@ func CleanLogFiles(options types.CleanLogOptions) (types.CleanLogResult, error) 
 			}
 		}, 10000)
 		if err != nil {
-			// Cleaning is destructive: an incomplete inventory must never be
-			// treated as a complete one, otherwise matching files in unreadable
-			// subtrees are silently left behind while the UI reports success.
-			return result, fmt.Errorf("扫描待清理目录 %s 失败，未继续执行清理: %w", normalizedDir, err)
+			return result, fmt.Errorf("扫描待清理目录 %s 失败，未执行清理: %w", normalizedDir, err)
+		}
+		for _, file := range files {
+			if _, ok := seen[file]; ok {
+				continue
+			}
+			seen[file] = struct{}{}
+			filesToClean = append(filesToClean, file)
+		}
+	}
+
+	for _, file := range filesToClean {
+		info, err := os.Stat(file)
+		if err != nil {
+			continue
 		}
 
-		for _, file := range files {
-			info, err := os.Stat(file)
-			if err != nil {
-				continue
-			}
+		if options.Action == "truncate" && options.ThresholdBytes != nil &&
+			info.Size() < *options.ThresholdBytes {
+			continue
+		}
+		if options.Days != nil && info.ModTime().After(cutoffTime) {
+			continue
+		}
 
-			// Apply size threshold only for truncate
-			if options.Action == "truncate" && options.ThresholdBytes != nil &&
-				info.Size() < *options.ThresholdBytes {
-				continue
+		if options.Action == "delete" {
+			if err := os.Remove(file); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
+			} else {
+				result.Cleaned++
 			}
-
-			// Apply days filter
-			if options.Days != nil && info.ModTime().After(cutoffTime) {
-				continue
-			}
-
-			if options.Action == "delete" {
-				if err := os.Remove(file); err != nil {
-					result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
-				} else {
-					result.Cleaned++
-				}
-			} else if options.Action == "truncate" {
-				if err := os.WriteFile(file, []byte{}, 0644); err != nil {
-					result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
-				} else {
-					result.Cleaned++
-				}
+		} else if options.Action == "truncate" {
+			if err := os.WriteFile(file, []byte{}, 0644); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
+			} else {
+				result.Cleaned++
 			}
 		}
 	}
