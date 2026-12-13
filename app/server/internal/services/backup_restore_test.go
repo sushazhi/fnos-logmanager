@@ -246,3 +246,53 @@ func TestSafeRestoreTargetRejectsSymlinkParents(t *testing.T) {
 		t.Fatal("ordinary missing leaf below an allowed directory should be accepted")
 	}
 }
+
+
+// A tar end marker can be read before gzip reaches its trailer. Preview and
+// restore must therefore reject a truncated gzip stream during preflight,
+// before any destination file is created.
+func TestRestoreRejectsTruncatedGzipBeforeWriting(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("SafePath is unix-path oriented; run this on linux")
+	}
+
+	root := t.TempDir()
+	logDir := filepath.Join(root, "logs")
+	backupDir := filepath.Join(root, "backup")
+	if err := os.MkdirAll(logDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(backupDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Get()
+	oldLogDirs, oldBase := cfg.LogDirs, cfg.Backup.BaseDir
+	cfg.LogDirs, cfg.Backup.BaseDir = []string{logDir}, backupDir
+	defer func() { cfg.LogDirs, cfg.Backup.BaseDir = oldLogDirs, oldBase }()
+
+	archivePath := buildTestArchive(t, backupDir, []testMember{{
+		name: "backup-t/" + strings.TrimPrefix(logDir, "/") + "/must-not-exist.log",
+		body: "restored content",
+	}})
+	data, err := os.ReadFile(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 8 {
+		t.Fatal("test archive unexpectedly short")
+	}
+	if err := os.WriteFile(archivePath, data[:len(data)-4], 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := PreviewBackup(archivePath, 20); err == nil {
+		t.Fatal("preview must reject a truncated gzip trailer")
+	}
+	if _, err := RestoreBackup(archivePath, types.RestoreOptions{}); err == nil {
+		t.Fatal("restore must reject a truncated gzip trailer")
+	}
+	if _, err := os.Stat(filepath.Join(logDir, "must-not-exist.log")); !os.IsNotExist(err) {
+		t.Fatalf("corrupt archive must not create a destination file, stat err=%v", err)
+	}
+}
