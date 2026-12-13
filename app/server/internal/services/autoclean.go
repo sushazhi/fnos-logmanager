@@ -517,9 +517,9 @@ func executeCleanMatches(matches []cleanMatch, action string, maxFiles int) type
 		var actionErr error
 		switch action {
 		case "delete":
-			actionErr = os.Remove(m.Path)
+			actionErr = DeleteLogFile(m.Path, "")
 		case "truncate":
-			actionErr = os.WriteFile(m.Path, []byte{}, 0644)
+			actionErr = TruncateLogFile(m.Path, "")
 		default:
 			actionErr = fmt.Errorf("unknown action: %s", action)
 		}
