@@ -1024,8 +1024,11 @@ func CleanUninstalledLogs() (types.CleanLogResult, error) {
 		}
 	}
 
-	removed, nonEmpty := removeEmptyUninstalledDirs(config.Get().LogDirs, installedSet)
+	removed, nonEmpty, dirErr := removeEmptyUninstalledDirs(config.Get().LogDirs, installedSet)
 	result.Cleaned += removed
+	if dirErr != nil {
+		return result, dirErr
+	}
 
 	if len(nonEmpty) > 0 {
 		apps := make([]string, 0, len(nonEmpty))
@@ -1048,30 +1051,33 @@ func CleanUninstalledLogs() (types.CleanLogResult, error) {
 // upward after children are removed. Returns the number of removed dirs and,
 // per uninstalled app, the shallowest directory that is still non-empty after
 // cleaning (candidates for manual review, never removed here).
-func removeEmptyUninstalledDirs(dirs []string, installedSet map[string]bool) (int, map[string]string) {
+func removeEmptyUninstalledDirs(dirs []string, installedSet map[string]bool) (int, map[string]string, error) {
 	nonEmpty := map[string]string{}
-	removed := 0
+	var candidates []string
 
+	// Finish every traversal before deleting anything. A failed or partial
+	// walk must not be interpreted as proof that the remaining directories
+	// are safe to clean.
 	for _, dir := range dirs {
 		normalizedDir := utils.SafePath(dir)
 		if normalizedDir == "" {
 			continue
 		}
-		if _, err := os.Stat(normalizedDir); os.IsNotExist(err) {
-			continue
+		if _, err := os.Stat(normalizedDir); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return 0, nil, fmt.Errorf("检查卸载应用目录 %s 失败，未执行目录清理: %w", normalizedDir, err)
 		}
 
-		var candidates []string
-		walkErr := filepath.Walk(normalizedDir, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return nil // best effort: unreadable entries are not ours to judge
+		walkErr := filepath.WalkDir(normalizedDir, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
 			}
-			// Walk uses Lstat, so a symlink to a dir fails IsDir — both cases
-			// are excluded: links must never be followed or removed.
-			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
 				return nil
 			}
-			if isIgnoredLogDir(info.Name()) {
+			if isIgnoredLogDir(entry.Name()) {
 				return filepath.SkipDir
 			}
 			if path == normalizedDir {
@@ -1085,33 +1091,45 @@ func removeEmptyUninstalledDirs(dirs []string, installedSet map[string]bool) (in
 			return nil
 		})
 		if walkErr != nil {
-			slog.Warn("uninstalled-dir scan aborted", "dir", normalizedDir, "error", walkErr)
-			continue
-		}
-
-		// Reverse lexicographic order visits every child before its parent.
-		sort.Sort(sort.Reverse(sort.StringSlice(candidates)))
-		for _, d := range candidates {
-			entries, err := os.ReadDir(d)
-			if err != nil {
-				continue
-			}
-			if len(entries) > 0 {
-				appName := extractAppNameFromPath(d)
-				if prev, ok := nonEmpty[appName]; !ok || len(d) < len(prev) {
-					nonEmpty[appName] = d
-				}
-				continue
-			}
-			if err := os.Remove(d); err != nil {
-				slog.Debug("failed to remove empty uninstalled dir", "dir", d, "error", err)
-			} else {
-				removed++
-			}
+			return 0, nil, fmt.Errorf("扫描卸载应用目录 %s 失败，未执行目录清理: %w", normalizedDir, walkErr)
 		}
 	}
 
-	return removed, nonEmpty
+	// Preflight directory readability before the first destructive operation.
+	for _, dir := range candidates {
+		if _, err := os.ReadDir(dir); err != nil && !os.IsNotExist(err) {
+			return 0, nil, fmt.Errorf("检查卸载应用目录 %s 失败，未执行目录清理: %w", dir, err)
+		}
+	}
+
+	// Reverse lexicographic order visits every child before its parent.
+	sort.Sort(sort.Reverse(sort.StringSlice(candidates)))
+	removed := 0
+	for _, dir := range candidates {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return removed, nonEmpty, fmt.Errorf("读取卸载应用目录 %s 失败，目录清理可能不完整: %w", dir, err)
+		}
+		if len(entries) > 0 {
+			appName := extractAppNameFromPath(dir)
+			if prev, ok := nonEmpty[appName]; !ok || len(dir) < len(prev) {
+				nonEmpty[appName] = dir
+			}
+			continue
+		}
+		if err := os.Remove(dir); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return removed, nonEmpty, fmt.Errorf("删除空目录 %s 失败: %w", dir, err)
+		}
+		removed++
+	}
+
+	return removed, nonEmpty, nil
 }
 
 // notifyUninstalledLeftovers sends a reminder about non-empty leftover
