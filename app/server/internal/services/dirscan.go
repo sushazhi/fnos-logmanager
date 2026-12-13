@@ -1,6 +1,8 @@
 package services
 
 import (
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -34,6 +36,7 @@ const dirScanConcurrency = 4
 
 // dirScanResult 是单个日志目录一次遍历的聚合结果。
 type dirScanResult struct {
+	Err           error
 	Exists        bool
 	LogFiles      []string
 	ArchiveFiles  []string
@@ -128,7 +131,11 @@ func ScanDirResult(dir string) *dirScanResult {
 
 	dirScanMu.Lock()
 	running.result = result
-	dirScanCache[normalized] = &dirScanCacheEntry{result: result, at: time.Now()}
+	// Never cache an incomplete scan: a transient permission/I/O failure must
+	// not turn a partial directory listing into a seemingly complete result.
+	if result.Err == nil {
+		dirScanCache[normalized] = &dirScanCacheEntry{result: result, at: time.Now()}
+	}
 	delete(dirScanRunning, normalized)
 	dirScanMu.Unlock()
 	close(running.done)
@@ -151,12 +158,9 @@ func walkDirForLogs(normalizedDir string) *dirScanResult {
 	result.Exists = true
 
 	start := time.Now()
-	_ = filepath.WalkDir(normalizedDir, func(path string, d os.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(normalizedDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			if os.IsPermission(err) {
-				return nil
-			}
-			// 与 findFiles 保持一致：非权限错误终止遍历，保留已收集的部分结果。
+			// A partial result must never be presented as a complete inventory.
 			return err
 		}
 		if d.Type()&os.ModeSymlink != 0 {
@@ -202,6 +206,15 @@ func walkDirForLogs(normalizedDir string) *dirScanResult {
 		}
 		return nil
 	})
+
+	if walkErr != nil {
+		result.Err = fmt.Errorf("扫描目录 %s 失败: %w", normalizedDir, walkErr)
+		// Discard partial entries so callers cannot accidentally act on them.
+		result.LogFiles = nil
+		result.ArchiveFiles = nil
+		result.fileMeta = nil
+		result.LogSize, result.ArchiveSize, result.LargeLogFiles = 0, 0, 0
+	}
 
 	slog.Debug("dir scan done",
 		"dir", normalizedDir,
