@@ -413,9 +413,10 @@ func TestRemoveEmptyUninstalledDirs(t *testing.T) {
 	installed := map[string]bool{"myapp": true}
 	removed, nonEmpty := removeEmptyUninstalledDirs([]string{root}, installed)
 
-	// ghostapp/logs, ghostapp/data/logs, ghostapp/empty/nested, ghostapp/empty
-	if removed != 4 {
-		t.Fatalf("removed=%d, want 4", removed)
+	// ghostapp/logs, ghostapp/empty/nested, and ghostapp/empty.
+	// ghostapp/data is non-empty (db.sqlite), so it and its parent stay.
+	if removed != 3 {
+		t.Fatalf("removed=%d, want 3", removed)
 	}
 	for _, rel := range []string{"ghostapp/logs", "ghostapp/data/logs", "ghostapp/empty"} {
 		if _, err := os.Stat(filepath.Join(appdata, filepath.FromSlash(rel))); !os.IsNotExist(err) {
