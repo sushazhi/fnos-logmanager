@@ -117,7 +117,22 @@ func validateBackupReader(f *os.File, maxBytes int64) error {
 	if err != nil {
 		return fmt.Errorf("备份文件不是有效的 gzip 归档")
 	}
-	tr := tar.NewReader(gz)
+	// Bound the fully decompressed stream as well as regular-file payloads.
+	// A gzip member may contain enormous trailing data or metadata even when
+	// the tar payload itself is within maxBytes.
+	maxExpandedBytes := maxBytes
+	maxInt64 := int64(^uint64(0) >> 1)
+	if maxExpandedBytes > maxInt64-restoreMaxArchiveOverhead {
+		maxExpandedBytes = maxInt64
+	} else {
+		maxExpandedBytes += restoreMaxArchiveOverhead
+	}
+	readLimit := maxExpandedBytes
+	if readLimit < maxInt64 {
+		readLimit++ // One extra byte distinguishes an exact-limit stream from overflow.
+	}
+	limited := &io.LimitedReader{R: gz, N: readLimit}
+	tr := tar.NewReader(limited)
 	var totalBytes int64
 	seen := 0
 	for {
@@ -147,9 +162,13 @@ func validateBackupReader(f *os.File, maxBytes int64) error {
 			return fmt.Errorf("读取归档成员 %s 失败: %w", hdr.Name, err)
 		}
 	}
-	if _, err := io.Copy(io.Discard, gz); err != nil {
+	if _, err := io.Copy(io.Discard, limited); err != nil {
 		_ = gz.Close()
 		return fmt.Errorf("备份归档完整性校验失败: %w", err)
+	}
+	if limited.N == 0 {
+		_ = gz.Close()
+		return fmt.Errorf("备份归档解压内容超过大小限制")
 	}
 	if err := gz.Close(); err != nil {
 		return fmt.Errorf("关闭 gzip 校验流失败: %w", err)
