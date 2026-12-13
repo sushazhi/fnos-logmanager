@@ -304,25 +304,44 @@ func TestReserveGrepBytesEnforcesConcurrentBudget(t *testing.T) {
 	}
 }
 
-func TestGrepOneFileMarksReadErrorsAsIncomplete(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("opening directories as files is platform-specific")
-	}
-	dir := t.TempDir()
+func TestGrepOneFileRejectsNonRegularFile(t *testing.T) {
+	dir := grepTestRoot(t)
+	withGrepLogDirs(t, dir)
 	info, err := os.Stat(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	agg, interrupted := grepOneFile(context.Background(), grepCandidate{
 		path: dir, size: info.Size(), app: "test",
-	}, func(string) bool { return false }, 10)
+	}, func(string) bool { return false }, 10, "")
 	if interrupted {
-		t.Fatal("read error must not be reported as a timeout")
+		t.Fatal("file open failure must not be reported as a timeout")
 	}
-	if agg.stat.Skipped != "read-error" {
-		t.Fatalf("Skipped = %q, want read-error", agg.stat.Skipped)
+	if agg.stat.Skipped != "unreadable" {
+		t.Fatalf("Skipped = %q, want unreadable", agg.stat.Skipped)
 	}
-	if !agg.stat.Truncated {
-		t.Fatal("read error must mark the file result incomplete")
+}
+
+func TestGrepOneFileRejectsSymlinkLeaf(t *testing.T) {
+	root := grepTestRoot(t)
+	outside := t.TempDir()
+	outsideFile := writeFixture(t, outside, "secret.log", "secret needle\n")
+	link := filepath.Join(root, "linked.log")
+	if err := os.Symlink(outsideFile, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	withGrepLogDirs(t, root)
+	info, err := os.Stat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agg, _ := grepOneFile(context.Background(), grepCandidate{
+		path: link, size: info.Size(), app: "test",
+	}, func(line string) bool { return strings.Contains(line, "needle") }, 10, "")
+	if agg.stat.Skipped != "unreadable" {
+		t.Fatalf("symlink candidate must be rejected, Skipped = %q", agg.stat.Skipped)
+	}
+	if len(agg.matches) != 0 {
+		t.Fatalf("symlink target must not be searched: %+v", agg.matches)
 	}
 }
