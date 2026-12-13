@@ -703,8 +703,12 @@ func ReadLogFileAt(filePath string, options types.ReadLogOptions) (types.ReadLog
 		}, nil
 	}
 
-	// Large file: stream read
-	return readLargeFileStreaming(normalizedPath, options, info.Size())
+	// Large file: stream read. This helper is used only by the internal
+	// already-authorized /proc-fd reader; open once and stream from that handle.
+	f, err := os.Open(normalizedPath)
+	if err != nil { return types.ReadLogResult{}, err }
+	defer f.Close()
+	return readLargeFileStreaming(f, options, info.Size())
 }
 
 // countLinesInContent returns the number of lines in a string, where an empty
