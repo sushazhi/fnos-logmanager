@@ -1194,6 +1194,9 @@ func CleanLogFiles(options types.CleanLogOptions) (types.CleanLogResult, error) 
 	for _, file := range filesToClean {
 		info, err := os.Stat(file)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: 无法读取文件状态: %s", file, err.Error()))
+			}
 			continue
 		}
 
@@ -1220,6 +1223,9 @@ func CleanLogFiles(options types.CleanLogOptions) (types.CleanLogResult, error) 
 		}
 	}
 
+	if len(result.Errors) > 0 {
+		return result, fmt.Errorf("清理未完整完成，存在 %d 个文件操作错误", len(result.Errors))
+	}
 	return result, nil
 }
 
