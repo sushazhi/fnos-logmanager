@@ -15,6 +15,7 @@ import (
 	"github.com/sushazhi/fnos-logmanager/internal/config"
 	"github.com/sushazhi/fnos-logmanager/internal/types"
 	"github.com/sushazhi/fnos-logmanager/internal/utils"
+	"golang.org/x/sys/unix"
 )
 
 // CleanRule represents a scheduled cleanup rule.
@@ -211,6 +212,50 @@ func GetCleanRule(id string) (*CleanRule, error) {
 
 // validateCleanRuleDirs keeps destructive rules within configured log roots.
 // Empty means the configured roots themselves, never an unrestricted filesystem scan.
+// deleteCleanFileWithinDirs removes a scanned file through a pinned parent
+// descriptor. The caller supplies the exact scan roots; this keeps the helper
+// usable by the cleanup worker without weakening user-facing path ACL checks.
+func deleteCleanFileWithinDirs(filePath string, dirs []string) error {
+	normalized := utils.SafePath(filePath)
+	if normalized == "" {
+		return fmt.Errorf("清理文件路径无效")
+	}
+	for _, dir := range dirs {
+		root := utils.SafePath(dir)
+		if root == "" {
+			continue
+		}
+		rel, err := filepath.Rel(root, normalized)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		parentFD, err := openRestoreDir(filepath.Dir(normalized), false)
+		if err != nil {
+			return err
+		}
+		leaf := filepath.Base(normalized)
+		fd, err := unix.Openat(parentFD, leaf, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			_ = unix.Close(parentFD)
+			return err
+		}
+		f := os.NewFile(uintptr(fd), normalized)
+		info, statErr := f.Stat()
+		_ = f.Close()
+		if statErr != nil || !info.Mode().IsRegular() {
+			_ = unix.Close(parentFD)
+			if statErr != nil {
+				return statErr
+			}
+			return fmt.Errorf("清理目标不是普通文件")
+		}
+		err = unix.Unlinkat(parentFD, leaf, 0)
+		_ = unix.Close(parentFD)
+		return err
+	}
+	return fmt.Errorf("清理文件不在扫描目录范围内: %s", filePath)
+}
+
 func validateCleanRuleDirs(dirs []string) error {
 	allowed := config.Get().LogDirs
 	for _, dir := range dirs {
@@ -651,7 +696,7 @@ func cleanEmptyItems(dirs []string, matchName func(string) bool, maxFiles int) (
 		if maxFiles > 0 && result.Cleaned >= maxFiles {
 			break
 		}
-		if err := DeleteLogFile(path, ""); err != nil {
+		if err := deleteCleanFileWithinDirs(path, dirs); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", path, err.Error()))
 		} else {
 			result.Cleaned++
