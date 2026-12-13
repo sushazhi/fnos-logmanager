@@ -2,9 +2,9 @@ package services
 
 import (
 	"archive/tar"
+	"compress/gzip"
 	"crypto/rand"
 	"encoding/hex"
-	"compress/gzip"
 	"fmt"
 	"io"
 	"os"
@@ -110,25 +110,50 @@ func safeRestoreTarget(target string, allowedDirs []string) bool {
 
 // validateBackupReader validates a private, seekable snapshot of the archive.
 func validateBackupReader(f *os.File, maxBytes int64) error {
-	if _, err := f.Seek(0, io.SeekStart); err != nil { return err }
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
 	gz, err := gzip.NewReader(f)
-	if err != nil { return fmt.Errorf("备份文件不是有效的 gzip 归档") }
+	if err != nil {
+		return fmt.Errorf("备份文件不是有效的 gzip 归档")
+	}
 	tr := tar.NewReader(gz)
 	var totalBytes int64
 	seen := 0
 	for {
 		hdr, nextErr := tr.Next()
-		if nextErr == io.EOF { break }
-		if nextErr != nil { _ = gz.Close(); return fmt.Errorf("读取归档失败: %w", nextErr) }
+		if nextErr == io.EOF {
+			break
+		}
+		if nextErr != nil {
+			_ = gz.Close()
+			return fmt.Errorf("读取归档失败: %w", nextErr)
+		}
 		seen++
-		if seen > restoreMaxMembers { _ = gz.Close(); return fmt.Errorf("归档成员数超过上限 %d", restoreMaxMembers) }
-		if hdr.Typeflag != tar.TypeReg { continue }
-		if hdr.Size < 0 || hdr.Size > maxBytes-totalBytes { _ = gz.Close(); return fmt.Errorf("恢复内容超过大小限制") }
+		if seen > restoreMaxMembers {
+			_ = gz.Close()
+			return fmt.Errorf("归档成员数超过上限 %d", restoreMaxMembers)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		if hdr.Size < 0 || hdr.Size > maxBytes-totalBytes {
+			_ = gz.Close()
+			return fmt.Errorf("恢复内容超过大小限制")
+		}
 		totalBytes += hdr.Size
-		if _, err := io.CopyN(io.Discard, tr, hdr.Size); err != nil { _ = gz.Close(); return fmt.Errorf("读取归档成员 %s 失败: %w", hdr.Name, err) }
+		if _, err := io.CopyN(io.Discard, tr, hdr.Size); err != nil {
+			_ = gz.Close()
+			return fmt.Errorf("读取归档成员 %s 失败: %w", hdr.Name, err)
+		}
 	}
-	if _, err := io.Copy(io.Discard, gz); err != nil { _ = gz.Close(); return fmt.Errorf("备份归档完整性校验失败: %w", err) }
-	if err := gz.Close(); err != nil { return fmt.Errorf("关闭 gzip 校验流失败: %w", err) }
+	if _, err := io.Copy(io.Discard, gz); err != nil {
+		_ = gz.Close()
+		return fmt.Errorf("备份归档完整性校验失败: %w", err)
+	}
+	if err := gz.Close(); err != nil {
+		return fmt.Errorf("关闭 gzip 校验流失败: %w", err)
+	}
 	return nil
 }
 
@@ -137,7 +162,9 @@ func validateBackupReader(f *os.File, maxBytes int64) error {
 // replacement or concurrent writes cannot alter the bytes used for restore.
 func openValidatedBackupArchive(safePath string, maxBytes int64) (*tar.Reader, *os.File, error) {
 	src, err := openBackupFileNoFollow(safePath)
-	if err != nil { return nil, nil, fmt.Errorf("安全打开备份文件失败: %w", err) }
+	if err != nil {
+		return nil, nil, fmt.Errorf("安全打开备份文件失败: %w", err)
+	}
 	defer src.Close()
 	info, err := src.Stat()
 	if err != nil { return nil, nil, err }
@@ -156,26 +183,40 @@ func openValidatedBackupArchive(safePath string, maxBytes int64) (*tar.Reader, *
 		return nil, nil, fmt.Errorf("备份文件超过归档大小限制")
 	}
 	snapshot, err := os.CreateTemp("", "logmanager-backup-snapshot-")
-	if err != nil { return nil, nil, fmt.Errorf("创建备份快照失败: %w", err) }
+	if err != nil {
+		return nil, nil, fmt.Errorf("创建备份快照失败: %w", err)
+	}
 	snapshotPath := snapshot.Name()
 	defer os.Remove(snapshotPath)
 	ok := false
 	defer func() { if !ok { _ = snapshot.Close() } }()
-	if err := snapshot.Chmod(0600); err != nil { return nil, nil, err }
+	if err := snapshot.Chmod(0600); err != nil {
+		return nil, nil, err
+	}
 	copyLimit := maxArchiveBytes
 	if copyLimit < maxInt64 {
 		copyLimit++ // Detect growth after Stat without permitting an unbounded copy.
 	}
 	copied, err := io.Copy(snapshot, io.LimitReader(src, copyLimit))
-	if err != nil { return nil, nil, fmt.Errorf("创建备份快照失败: %w", err) }
+	if err != nil {
+		return nil, nil, fmt.Errorf("创建备份快照失败: %w", err)
+	}
 	if copied > maxArchiveBytes {
 		return nil, nil, fmt.Errorf("备份文件超过归档大小限制")
 	}
-	if err := snapshot.Sync(); err != nil { return nil, nil, err }
-	if err := validateBackupReader(snapshot, maxBytes); err != nil { return nil, nil, err }
-	if _, err := snapshot.Seek(0, io.SeekStart); err != nil { return nil, nil, err }
+	if err := snapshot.Sync(); err != nil {
+		return nil, nil, err
+	}
+	if err := validateBackupReader(snapshot, maxBytes); err != nil {
+		return nil, nil, err
+	}
+	if _, err := snapshot.Seek(0, io.SeekStart); err != nil {
+		return nil, nil, err
+	}
 	gz, err := gzip.NewReader(snapshot)
-	if err != nil { return nil, nil, fmt.Errorf("备份文件不是有效的 gzip 归档") }
+	if err != nil {
+		return nil, nil, fmt.Errorf("备份文件不是有效的 gzip 归档")
+	}
 	ok = true
 	return tar.NewReader(gz), snapshot, nil
 }
