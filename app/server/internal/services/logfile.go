@@ -1200,7 +1200,10 @@ func CleanLogFiles(options types.CleanLogOptions) (types.CleanLogResult, error) 
 			}
 		}, 10000)
 		if err != nil {
-			continue
+			// Cleaning is destructive: an incomplete inventory must never be
+			// treated as a complete one, otherwise matching files in unreadable
+			// subtrees are silently left behind while the UI reports success.
+			return result, fmt.Errorf("扫描待清理目录 %s 失败，未继续执行清理: %w", normalizedDir, err)
 		}
 
 		for _, file := range files {
