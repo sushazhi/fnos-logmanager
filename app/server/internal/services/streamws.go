@@ -435,9 +435,9 @@ func cleanupLogStream(client *logStreamClient) {
 func CloseLogStreamWS() {
 	logStreamClients.Range(func(key, value interface{}) bool {
 		if client, ok := value.(*logStreamClient); ok {
-			client.ws.WriteMessage(websocket.CloseMessage,
-				websocket.FormatCloseMessage(1001, "Server shutting down"))
-			client.ws.Close()
+			// Closing the connection is safe alongside the handler's writer;
+			// do not issue a concurrent Gorilla WebSocket write here.
+			_ = client.ws.Close()
 		}
 		return true
 	})
@@ -738,9 +738,9 @@ func CloseDockerStreamWS() {
 	dockerStreamClients.Range(func(key, value interface{}) bool {
 		if client, ok := value.(*dockerStreamClient); ok {
 			stopDockerStreamProcess(client)
-			client.ws.WriteMessage(websocket.CloseMessage,
+			_ = client.writeMessage(websocket.CloseMessage,
 				websocket.FormatCloseMessage(1001, "Server shutting down"))
-			client.ws.Close()
+			_ = client.ws.Close()
 		}
 		return true
 	})
