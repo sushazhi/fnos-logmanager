@@ -15,6 +15,7 @@ import (
 	"github.com/sushazhi/fnos-logmanager/internal/config"
 	"github.com/sushazhi/fnos-logmanager/internal/types"
 	"github.com/sushazhi/fnos-logmanager/internal/utils"
+	"golang.org/x/sys/unix"
 )
 
 // CleanRule represents a scheduled cleanup rule.
@@ -209,6 +210,63 @@ func GetCleanRule(id string) (*CleanRule, error) {
 	return &cp, nil
 }
 
+// validateCleanRuleDirs keeps destructive rules within configured log roots.
+// Empty means the configured roots themselves, never an unrestricted filesystem scan.
+// deleteCleanFileWithinDirs removes a scanned file through a pinned parent
+// descriptor. The caller supplies the exact scan roots; this keeps the helper
+// usable by the cleanup worker without weakening user-facing path ACL checks.
+func deleteCleanFileWithinDirs(filePath string, dirs []string) error {
+	normalized := utils.SafePath(filePath)
+	if normalized == "" {
+		return fmt.Errorf("清理文件路径无效")
+	}
+	for _, dir := range dirs {
+		root := utils.SafePath(dir)
+		if root == "" {
+			continue
+		}
+		rel, err := filepath.Rel(root, normalized)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		parentFD, err := openRestoreDir(filepath.Dir(normalized), false)
+		if err != nil {
+			return err
+		}
+		leaf := filepath.Base(normalized)
+		fd, err := unix.Openat(parentFD, leaf, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			_ = unix.Close(parentFD)
+			return err
+		}
+		f := os.NewFile(uintptr(fd), normalized)
+		info, statErr := f.Stat()
+		_ = f.Close()
+		if statErr != nil || !info.Mode().IsRegular() {
+			_ = unix.Close(parentFD)
+			if statErr != nil {
+				return statErr
+			}
+			return fmt.Errorf("清理目标不是普通文件")
+		}
+		err = unix.Unlinkat(parentFD, leaf, 0)
+		_ = unix.Close(parentFD)
+		return err
+	}
+	return fmt.Errorf("清理文件不在扫描目录范围内: %s", filePath)
+}
+
+func validateCleanRuleDirs(dirs []string) error {
+	allowed := config.Get().LogDirs
+	for _, dir := range dirs {
+		normalized := utils.SafePath(dir)
+		if normalized == "" || !utils.IsAllowedPath(normalized, allowed) {
+			return fmt.Errorf("清理目录不在允许的日志目录范围内: %s", dir)
+		}
+	}
+	return nil
+}
+
 // CreateCleanRule creates a new auto-clean rule.
 func CreateCleanRule(rule CleanRule) (*CleanRule, error) {
 	if globalAutoClean == nil {
@@ -227,6 +285,7 @@ func CreateCleanRule(rule CleanRule) (*CleanRule, error) {
 	if !utils.IsValidAction(rule.Action) {
 		return nil, fmt.Errorf("无效的操作类型: %s", rule.Action)
 	}
+	if err := validateCleanRuleDirs(rule.LogDirs); err != nil { return nil, err }
 
 	rule.ID = fmt.Sprintf("clean_%d", time.Now().UnixNano())
 	// Default a missing Enabled (clients that don't send the field) to true,
@@ -255,6 +314,9 @@ func CreateCleanRule(rule CleanRule) (*CleanRule, error) {
 func UpdateCleanRule(id string, update CleanRule) (*CleanRule, error) {
 	if globalAutoClean == nil {
 		return nil, fmt.Errorf("auto-clean not initialized")
+	}
+	if len(update.LogDirs) > 0 {
+		if err := validateCleanRuleDirs(update.LogDirs); err != nil { return nil, err }
 	}
 
 	globalAutoClean.mu.Lock()
@@ -437,7 +499,7 @@ func cleanNameMatcher(filePattern, action string) (func(string) bool, error) {
 // Scan-only, so the collection phase and the destructive phase stay separable
 // (and testable). Symlinks are never followed or collected, and known
 // non-log directories (venv, node_modules, ...) are skipped like findFiles.
-func matchCleanFiles(searchDirs []string, matchName func(string) bool, minSize, maxSize int64, retentionDays int) []cleanMatch {
+func matchCleanFiles(searchDirs []string, matchName func(string) bool, minSize, maxSize int64, retentionDays int) ([]cleanMatch, error) {
 	var cutoffTime time.Time
 	if retentionDays > 0 {
 		cutoffTime = time.Now().AddDate(0, 0, -retentionDays)
@@ -448,29 +510,25 @@ func matchCleanFiles(searchDirs []string, matchName func(string) bool, minSize, 
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
 			continue
 		}
-
-		walkErr := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				if os.IsPermission(err) {
-					return nil
-				}
-				return err
+		walkErr := filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
 			}
-			if info.IsDir() {
-				if isIgnoredLogDir(info.Name()) {
+			if entry.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if entry.IsDir() {
+				if isIgnoredLogDir(entry.Name()) {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			// Never follow/act on symlinks: truncating or removing a link would
-			// write/delete the link TARGET, which may live outside the scanned
-			// directory (and outside the log dirs entirely).
-			if info.Mode()&os.ModeSymlink != 0 {
+			if !matchName(entry.Name()) {
 				return nil
 			}
-
-			if !matchName(info.Name()) {
-				return nil
+			info, err := entry.Info()
+			if err != nil {
+				return err
 			}
 			if minSize > 0 && info.Size() < minSize {
 				return nil
@@ -481,19 +539,17 @@ func matchCleanFiles(searchDirs []string, matchName func(string) bool, minSize, 
 			if retentionDays > 0 && info.ModTime().After(cutoffTime) {
 				return nil
 			}
-
 			matches = append(matches, cleanMatch{Path: path, Size: info.Size(), ModTime: info.ModTime()})
-			if len(matches) >= findFilesHardCap {
-				return filepath.SkipDir
+			if len(matches) > findFilesHardCap {
+				return fmt.Errorf("清理扫描超过安全上限 %d", findFilesHardCap)
 			}
 			return nil
 		})
 		if walkErr != nil {
-			slog.Warn("clean rule scan aborted for dir", "dir", dir, "error", walkErr)
+			return nil, fmt.Errorf("扫描清理目录 %s 失败，未执行清理: %w", dir, walkErr)
 		}
 	}
-
-	return matches
+	return matches, nil
 }
 
 // executeCleanMatches applies the rule action to collected matches. Reaching
@@ -506,9 +562,9 @@ func executeCleanMatches(matches []cleanMatch, action string, maxFiles int) type
 		var actionErr error
 		switch action {
 		case "delete":
-			actionErr = os.Remove(m.Path)
+			actionErr = DeleteLogFile(m.Path, "")
 		case "truncate":
-			actionErr = os.WriteFile(m.Path, []byte{}, 0644)
+			actionErr = TruncateLogFile(m.Path, "")
 		default:
 			actionErr = fmt.Errorf("unknown action: %s", action)
 		}
@@ -551,17 +607,20 @@ func executeCleanRule(rule *CleanRule) (types.CleanLogResult, error) {
 	normalizedDirs := make([]string, 0, len(searchDirs))
 	for _, dir := range searchDirs {
 		normalizedDir := utils.SafePath(dir)
-		if normalizedDir == "" {
-			continue
-		}
+		if normalizedDir == "" { return types.CleanLogResult{}, fmt.Errorf("清理目录无效: %s", dir) }
 		normalizedDirs = append(normalizedDirs, normalizedDir)
 	}
+	if err := validateCleanRuleDirs(normalizedDirs); err != nil { return types.CleanLogResult{}, err }
+	if len(normalizedDirs) == 0 { return types.CleanLogResult{}, fmt.Errorf("没有可清理的授权日志目录") }
 
 	if rule.Action == "cleanEmpty" {
-		return cleanEmptyItems(normalizedDirs, matchName, rule.MaxFilesToClean), nil
+		return cleanEmptyItems(normalizedDirs, matchName, rule.MaxFilesToClean)
 	}
 
-	matches := matchCleanFiles(normalizedDirs, matchName, rule.MinSizeBytes, rule.MaxSizeBytes, rule.RetentionDays)
+	matches, err := matchCleanFiles(normalizedDirs, matchName, rule.MinSizeBytes, rule.MaxSizeBytes, rule.RetentionDays)
+	if err != nil {
+		return types.CleanLogResult{}, err
+	}
 	return executeCleanMatches(matches, rule.Action, rule.MaxFilesToClean), nil
 }
 
@@ -572,7 +631,7 @@ func executeCleanRule(rule *CleanRule) (types.CleanLogResult, error) {
 // of a running app and hold no space anyway. When the installed-app list
 // cannot be determined, app-belonging files and all directories are skipped
 // and the skip is reported; nameless paths (non-app dirs) are still swept.
-func cleanEmptyItems(dirs []string, matchName func(string) bool, maxFiles int) types.CleanLogResult {
+func cleanEmptyItems(dirs []string, matchName func(string) bool, maxFiles int) (types.CleanLogResult, error) {
 	result := types.CleanLogResult{}
 
 	installedSet := make(map[string]bool)
@@ -587,28 +646,34 @@ func cleanEmptyItems(dirs []string, matchName func(string) bool, maxFiles int) t
 		}
 	}
 
+	// Complete every scan before removing a single file. If any directory is
+	// unreadable, abort the operation rather than acting on a partial inventory.
+	var emptyFiles []string
 	for _, dir := range dirs {
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
 			continue
 		}
-		walkErr := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				if os.IsPermission(err) {
-					return nil
-				}
-				return err
+		walkErr := filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
 			}
-			if info.IsDir() {
-				if isIgnoredLogDir(info.Name()) {
+			if entry.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if entry.IsDir() {
+				if isIgnoredLogDir(entry.Name()) {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			// Never follow/act on symlinks (see matchCleanFiles).
-			if info.Mode()&os.ModeSymlink != 0 {
+			if !matchName(entry.Name()) {
 				return nil
 			}
-			if info.Size() != 0 || !matchName(info.Name()) {
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if info.Size() != 0 {
 				return nil
 			}
 			if appName := extractAppNameFromPath(path); appName != "" {
@@ -616,32 +681,38 @@ func cleanEmptyItems(dirs []string, matchName func(string) bool, maxFiles int) t
 					return nil
 				}
 			}
-			if maxFiles > 0 && result.Cleaned >= maxFiles {
-				return filepath.SkipAll
-			}
-			if err := os.Remove(path); err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", path, err.Error()))
-			} else {
-				result.Cleaned++
+			emptyFiles = append(emptyFiles, path)
+			if len(emptyFiles) > findFilesHardCap {
+				return fmt.Errorf("空文件扫描超过安全上限 %d", findFilesHardCap)
 			}
 			return nil
 		})
 		if walkErr != nil {
-			slog.Warn("clean-empty rule scan aborted for dir", "dir", dir, "error", walkErr)
+			return result, fmt.Errorf("扫描空文件目录 %s 失败，未执行清理: %w", dir, walkErr)
 		}
 	}
 
-	if maxFiles > 0 && result.Cleaned >= maxFiles {
-		return result
-	}
-	if !haveInstalled {
-		return result
+	for _, path := range emptyFiles {
+		if maxFiles > 0 && result.Cleaned >= maxFiles {
+			break
+		}
+		if err := deleteCleanFileWithinDirs(path, dirs); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", path, err.Error()))
+		} else {
+			result.Cleaned++
+		}
 	}
 
-	removed, _ := removeEmptyUninstalledDirs(dirs, installedSet)
+	if (maxFiles > 0 && result.Cleaned >= maxFiles) || !haveInstalled {
+		return result, nil
+	}
+
+	removed, _, err := removeEmptyUninstalledDirs(dirs, installedSet)
 	result.Cleaned += removed
-
-	return result
+	if err != nil {
+		return result, err
+	}
+	return result, nil
 }
 
 // CleanEmptyLogItems is the one-shot entry point for the cleanEmpty action
@@ -659,7 +730,7 @@ func CleanEmptyLogItems() (types.CleanLogResult, error) {
 			dirs = append(dirs, normalized)
 		}
 	}
-	return cleanEmptyItems(dirs, matchName, 0), nil
+	return cleanEmptyItems(dirs, matchName, 0)
 }
 
 // StartAutoClean starts the auto-clean scheduler.

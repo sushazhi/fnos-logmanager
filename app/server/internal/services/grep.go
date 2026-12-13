@@ -18,6 +18,7 @@ import (
 	"github.com/sushazhi/fnos-logmanager/internal/config"
 	"github.com/sushazhi/fnos-logmanager/internal/types"
 	"github.com/sushazhi/fnos-logmanager/internal/utils"
+	"golang.org/x/sys/unix"
 )
 
 // 全局日志内容搜索。
@@ -98,16 +99,41 @@ type grepFileAgg struct {
 // 当它给出空集时退回 findFiles：忽略规则（node_modules/venv/...）与符号链接
 // 处理完全一致，只是没有缓存。这一步专为「开发机/测试环境里 SafePath 恒为空」
 // 兜底，避免功能静默失效；真机走不到这个分支。
-func scanLogFilesForGrep(dir string) []string {
-	if scan := ScanDirResult(dir); scan != nil && len(scan.LogFiles) > 0 {
-		return scan.LogFiles
+func scanLogFilesForGrep(dir string) ([]string, error) {
+	if scan := ScanDirResult(dir); scan != nil {
+		if scan.Err != nil {
+			return nil, scan.Err
+		}
+		if len(scan.LogFiles) > 0 {
+			return scan.LogFiles, nil
+		}
 	}
-	files, _ := findFiles(dir, isLogFile, findFilesHardCap)
-	return files
+	files, err := findFiles(dir, isLogFile, findFilesHardCap)
+	if err != nil {
+		return nil, fmt.Errorf("扫描内容搜索目录 %s 失败: %w", dir, err)
+	}
+	return files, nil
+}
+
+// reserveGrepBytes atomically reserves a file's full size before a worker reads it.
+// This prevents concurrent workers from each passing a stale budget check.
+func reserveGrepBytes(counter *atomic.Int64, size, budget int64) bool {
+	if size < 0 {
+		return false
+	}
+	for {
+		current := counter.Load()
+		if current > budget || size > budget-current {
+			return false
+		}
+		if counter.CompareAndSwap(current, current+size) {
+			return true
+		}
+	}
 }
 
 // collectGrepCandidates 枚举参与内容搜索的语料文件。
-func collectGrepCandidates(req *GrepRequest, uid string) []grepCandidate {
+func collectGrepCandidates(req *GrepRequest, uid string) ([]grepCandidate, error) {
 	appFilter := strings.ToLower(strings.TrimSpace(req.App))
 
 	var candidates []grepCandidate
@@ -125,8 +151,12 @@ func collectGrepCandidates(req *GrepRequest, uid string) []grepCandidate {
 			normalized = filepath.Clean(dir)
 		}
 		if _, err := os.Stat(normalized); err != nil {
-			// 目录不存在（存储卷未挂载等），跳过即可。
-			continue
+			// 未挂载的存储卷可以跳过；权限和 I/O 错误必须显式返回，
+			// 否则用户会把不完整搜索误认为没有命中。
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, fmt.Errorf("检查内容搜索目录 %s 失败: %w", normalized, err)
 		}
 		// 用户级 ACL 只在 POSIX 形态下判定。
 		//
@@ -139,7 +169,11 @@ func collectGrepCandidates(req *GrepRequest, uid string) []grepCandidate {
 			continue
 		}
 
-		for _, p := range scanLogFilesForGrep(dir) {
+		files, err := scanLogFilesForGrep(normalized)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range files {
 			if seen[p] {
 				continue
 			}
@@ -169,7 +203,7 @@ func collectGrepCandidates(req *GrepRequest, uid string) []grepCandidate {
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return candidates[i].modTime.After(candidates[j].modTime)
 	})
-	return candidates
+	return candidates, nil
 }
 
 // buildGrepMatcher 构造行匹配函数。
@@ -215,13 +249,13 @@ func bytesIndexByte(b []byte, c byte) int {
 // bufio.Scanner 有 1MiB 硬行上限，超长行会让后续内容被静默丢弃。
 // 返回 (聚合结果, 是否因超时/取消中断)。命名返回值配合 defer，
 // 保证任何一条 return 路径上 stat.Matches 都与已收集的 matches 数一致。
-func grepOneFile(ctx context.Context, cf grepCandidate, matcher func(string) bool, maxPerFile int) (agg grepFileAgg, interrupted bool) {
+func grepOneFile(ctx context.Context, cf grepCandidate, matcher func(string) bool, maxPerFile int, uid string) (agg grepFileAgg, interrupted bool) {
 	agg.stat = types.GrepFileStat{
 		Path: cf.path, AppName: cf.app, Size: cf.size,
 		SizeFormatted: utils.FormatBytes(cf.size),
 	}
 
-	f, err := os.Open(cf.path)
+	f, parentFD, _, err := openUserLogFile(uid, cf.path, unix.O_RDONLY)
 	if err != nil {
 		if os.IsPermission(err) {
 			agg.stat.Skipped = "permission"
@@ -231,6 +265,7 @@ func grepOneFile(ctx context.Context, cf grepCandidate, matcher func(string) boo
 		return agg, false
 	}
 	defer f.Close()
+	defer unix.Close(parentFD)
 
 	// 无论正常读完、读到错误还是中途被打断，命中数都要与已收集的 matches 一致。
 	defer func() { agg.stat.Matches = len(agg.matches) }()
@@ -270,7 +305,9 @@ func grepOneFile(ctx context.Context, cf grepCandidate, matcher func(string) boo
 			if errors.Is(readErr, io.EOF) {
 				break
 			}
-			// 读取失败按"该文件已尽力"处理，不当整体错误。
+			// 保留已经找到的命中，但明确标记该文件读取不完整。
+			agg.stat.Skipped = "read-error"
+			agg.stat.Truncated = true
 			break
 		}
 		// 检查点不必每行做一次（原子读+时间比较本身不便宜，长文件可达百万行），
@@ -317,7 +354,10 @@ func GrepLogs(ctx context.Context, req *GrepRequest, uid string) (*types.GrepRes
 		return nil, err
 	}
 
-	candidates := collectGrepCandidates(req, uid)
+	candidates, err := collectGrepCandidates(req, uid)
+	if err != nil {
+		return nil, err
+	}
 
 	// 单文件超大：跳过并计数，而不是悄悄不搜。
 	eligible := make([]grepCandidate, 0, len(candidates))
@@ -380,15 +420,16 @@ func GrepLogs(ctx context.Context, req *GrepRequest, uid string) (*types.GrepRes
 					continue
 				default:
 				}
-				if bytesSeen.Load() > grepTotalBytesBudget {
+				// Reserve the whole file size before reading. A plain Load check
+				// lets several workers pass concurrently and exceed the global budget.
+				if !reserveGrepBytes(&bytesSeen, cf.size, grepTotalBytesBudget) {
 					mu.Lock()
 					outOfBytes = true
 					mu.Unlock()
 					continue
 				}
 
-				agg, interrupted := grepOneFile(ctx, cf, matcher, perFileCap)
-				bytesSeen.Add(cf.size)
+				agg, interrupted := grepOneFile(ctx, cf, matcher, perFileCap, uid)
 
 				mu.Lock()
 				filesChecked++
@@ -422,13 +463,16 @@ func GrepLogs(ctx context.Context, req *GrepRequest, uid string) (*types.GrepRes
 	// 只保留有命中的文件用于排序；跳过的文件不占结果位，但单独计数，
 	// 好让「搜不到」和「没法搜」在 UI 上能区分开。
 	hits := make([]grepFileAgg, 0, len(aggs))
+	readErrors := 0
 	for _, a := range aggs {
-		if a.matchesAll > 0 {
-			hits = append(hits, a)
-			continue
-		}
 		if a.stat.Skipped != "" {
 			result.FilesSkipped++
+			if a.stat.Skipped == "read-error" {
+				readErrors++
+			}
+		}
+		if a.matchesAll > 0 {
+			hits = append(hits, a)
 		}
 	}
 	// 命中多的文件排前面，让 UI 先给出"重灾区"。
@@ -486,6 +530,6 @@ func GrepLogs(ctx context.Context, req *GrepRequest, uid string) (*types.GrepRes
 	}
 
 	result.OutOfTime = outOfTime
-	result.Truncated = result.Truncated || outOfTime || outOfBytes || outOfFiles || skippedLarge > 0
+	result.Truncated = result.Truncated || outOfTime || outOfBytes || outOfFiles || skippedLarge > 0 || readErrors > 0
 	return result, nil
 }

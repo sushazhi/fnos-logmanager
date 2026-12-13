@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sushazhi/fnos-logmanager/internal/config"
 )
 
 // buildCleanTree creates a directory tree aged 30 days (except recent.log)
@@ -61,7 +63,8 @@ func TestMatchCleanFilesDefaultScopeDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	matches, err := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	if err != nil { t.Fatal(err) }
 
 	got := make([]string, 0, len(matches))
 	for _, m := range matches {
@@ -93,7 +96,8 @@ func TestMatchCleanFilesDefaultScopeTruncateExcludesArchives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	matches, err := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	if err != nil { t.Fatal(err) }
 
 	for _, m := range matches {
 		if isArchiveFile(filepath.Base(m.Path)) {
@@ -119,7 +123,8 @@ func TestCleanNameMatcherExplicitPattern(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := matchCleanFiles([]string{root}, matchName, 0, 0, 0)
+	matches, err := matchCleanFiles([]string{root}, matchName, 0, 0, 0)
+	if err != nil { t.Fatal(err) }
 	if len(matches) != 1 || filepath.Base(matches[0].Path) != "seed.torrent" {
 		t.Fatalf("explicit pattern should select exactly seed.torrent, got %v", matches)
 	}
@@ -131,12 +136,17 @@ func TestCleanNameMatcherExplicitPattern(t *testing.T) {
 
 func TestExecuteCleanMatchesDeleteKeepsUserData(t *testing.T) {
 	root, _ := buildCleanTree(t)
+	cfg := config.Get()
+	oldDirs := cfg.LogDirs
+	cfg.LogDirs = []string{root}
+	defer func() { cfg.LogDirs = oldDirs }()
 
 	matchName, err := cleanNameMatcher("", "delete")
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	matches, err := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	if err != nil { t.Fatal(err) }
 	result := executeCleanMatches(matches, "delete", 0)
 
 	if result.Cleaned != len(matches) || len(result.Errors) != 0 {
@@ -158,12 +168,17 @@ func TestExecuteCleanMatchesDeleteKeepsUserData(t *testing.T) {
 
 func TestExecuteCleanMatchesTruncatePreservesArchives(t *testing.T) {
 	root, _ := buildCleanTree(t)
+	cfg := config.Get()
+	oldDirs := cfg.LogDirs
+	cfg.LogDirs = []string{root}
+	defer func() { cfg.LogDirs = oldDirs }()
 
 	matchName, err := cleanNameMatcher("", "truncate")
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	matches, err := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	if err != nil { t.Fatal(err) }
 	result := executeCleanMatches(matches, "truncate", 0)
 
 	if result.Cleaned != len(matches) || len(result.Errors) != 0 {
@@ -191,12 +206,17 @@ func TestExecuteCleanMatchesTruncatePreservesArchives(t *testing.T) {
 
 func TestExecuteCleanMatchesMaxFilesCap(t *testing.T) {
 	root, _ := buildCleanTree(t)
+	cfg := config.Get()
+	oldDirs := cfg.LogDirs
+	cfg.LogDirs = []string{root}
+	defer func() { cfg.LogDirs = oldDirs }()
 
 	matchName, err := cleanNameMatcher("", "delete")
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	matches, err := matchCleanFiles([]string{root}, matchName, 0, 0, 1)
+	if err != nil { t.Fatal(err) }
 	if len(matches) < 2 {
 		t.Fatalf("need at least 2 matches, got %d", len(matches))
 	}
@@ -288,7 +308,8 @@ func TestCleanEmptyItemsRemovesOnlyZeroByteLogFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := cleanEmptyItems([]string{root}, matchName, 0)
+	result, err := cleanEmptyItems([]string{root}, matchName, 0)
+	if err != nil { t.Fatal(err) }
 
 	if result.Cleaned != len(zeroFiles) {
 		t.Fatalf("cleaned=%d, want %d (errors: %v)", result.Cleaned, len(zeroFiles), result.Errors)
@@ -325,7 +346,8 @@ func TestCleanEmptyItemsExplicitPatternWidensScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := cleanEmptyItems([]string{root}, matchName, 0)
+	result, err := cleanEmptyItems([]string{root}, matchName, 0)
+	if err != nil { t.Fatal(err) }
 
 	if result.Cleaned != 1 {
 		t.Fatalf("cleaned=%d, want 1 (errors: %v)", result.Cleaned, result.Errors)
@@ -365,7 +387,8 @@ func TestCleanEmptyItemsSkipsInstalledAppsFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := cleanEmptyItems([]string{root}, matchName, 0)
+	result, err := cleanEmptyItems([]string{root}, matchName, 0)
+	if err != nil { t.Fatal(err) }
 
 	// ghostapp/empty.log + plain.log (files) + ghostapp/emptydir + ghostapp
 	// (dirs, cascaded once their contents emptied)
@@ -411,11 +434,15 @@ func TestRemoveEmptyUninstalledDirs(t *testing.T) {
 	}
 
 	installed := map[string]bool{"myapp": true}
-	removed, nonEmpty := removeEmptyUninstalledDirs([]string{root}, installed)
+	removed, nonEmpty, err := removeEmptyUninstalledDirs([]string{root}, installed)
+	if err != nil {
+		t.Fatalf("removeEmptyUninstalledDirs: %v", err)
+	}
 
-	// ghostapp/logs, ghostapp/data/logs, ghostapp/empty/nested, ghostapp/empty
-	if removed != 4 {
-		t.Fatalf("removed=%d, want 4", removed)
+	// ghostapp/logs, ghostapp/empty/nested, and ghostapp/empty.
+	// ghostapp/data is non-empty (db.sqlite), so it and its parent stay.
+	if removed != 3 {
+		t.Fatalf("removed=%d, want 3", removed)
 	}
 	for _, rel := range []string{"ghostapp/logs", "ghostapp/data/logs", "ghostapp/empty"} {
 		if _, err := os.Stat(filepath.Join(appdata, filepath.FromSlash(rel))); !os.IsNotExist(err) {
@@ -438,5 +465,81 @@ func TestRemoveEmptyUninstalledDirs(t *testing.T) {
 	want := filepath.Join(appdata, "ghostapp")
 	if len(nonEmpty) != 1 || nonEmpty["ghostapp"] != want {
 		t.Fatalf("nonEmpty=%v, want map[ghostapp:%s]", nonEmpty, want)
+	}
+}
+
+
+func TestExecuteCleanRuleAbortsBeforeDeletingOnIncompleteScan(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX absolute paths")
+	}
+	root := t.TempDir()
+	logPath := filepath.Join(root, "keep.log")
+	if err := os.WriteFile(logPath, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badParent := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(badParent, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := executeCleanRule(&CleanRule{
+		Action:  "delete",
+		LogDirs: []string{root, filepath.Join(badParent, "child")},
+	})
+	if err == nil {
+		t.Fatal("expected incomplete scan to abort cleanup")
+	}
+	if _, statErr := os.Stat(logPath); statErr != nil {
+		t.Fatalf("file from earlier scanned directory must remain untouched: %v", statErr)
+	}
+}
+
+func TestCleanEmptyItemsAbortsBeforeRemovingOnIncompleteScan(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX absolute paths")
+	}
+	seedInstalledApps(t, []string{"myapp"})
+	root := t.TempDir()
+	emptyPath := filepath.Join(root, "empty.log")
+	if err := os.WriteFile(emptyPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badParent := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(badParent, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	matchName, err := cleanNameMatcher("", "cleanEmpty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cleanEmptyItems([]string{root, filepath.Join(badParent, "child")}, matchName, 0)
+	if err == nil {
+		t.Fatal("expected incomplete scan to abort clean-empty")
+	}
+	if _, statErr := os.Stat(emptyPath); statErr != nil {
+		t.Fatalf("empty file must remain untouched after incomplete scan: %v", statErr)
+	}
+}
+
+func TestValidateCleanRuleDirsEnforcesConfiguredRoots(t *testing.T) {
+	root := t.TempDir()
+	allowed := filepath.Join(root, "logs")
+	outside := filepath.Join(root, "private")
+	if err := os.MkdirAll(allowed, 0755); err != nil { t.Fatal(err) }
+	if err := os.MkdirAll(outside, 0755); err != nil { t.Fatal(err) }
+	cfg := config.Get()
+	oldDirs := cfg.LogDirs
+	cfg.LogDirs = []string{allowed}
+	defer func() { cfg.LogDirs = oldDirs }()
+	if err := validateCleanRuleDirs([]string{filepath.Join(allowed, "app")}); err != nil {
+		t.Fatalf("child of configured log root should be allowed: %v", err)
+	}
+	if err := validateCleanRuleDirs([]string{outside}); err == nil {
+		t.Fatal("directory outside configured log roots must be rejected")
+	}
+	if err := validateCleanRuleDirs([]string{filepath.Join(allowed, "..", "private")}); err == nil {
+		t.Fatal("traversal outside configured log roots must be rejected")
 	}
 }

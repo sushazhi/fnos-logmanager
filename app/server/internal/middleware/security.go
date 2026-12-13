@@ -6,39 +6,120 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sushazhi/fnos-logmanager/internal/config"
 )
 
 // SecurityHeaders adds security-related HTTP headers.
 func SecurityHeaders(c *gin.Context) {
 	c.Header("X-Content-Type-Options", "nosniff")
-	c.Header("X-XSS-Protection", "1; mode=block")
-	c.Header("X-Frame-Options", "SAMEORIGIN")
-	c.Header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	// X-Frame-Options cannot express same-host/different-port embedding.
+	// In fnOS gateway mode CSP frame-ancestors is the authoritative policy;
+	// standalone mode keeps the legacy SAMEORIGIN protection.
+	setFrameOptions(c.Writer.Header(), config.IsGatewayMode())
+	// HSTS is only meaningful on HTTPS responses.
+	if isHTTPSRequest(c.Request, config.IsGatewayMode()) {
+		c.Header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	}
 	c.Header("X-Permitted-Cross-Domain-Policies", "none")
 	c.Header("X-Download-Options", "noopen")
 	c.Header("X-DNS-Prefetch-Control", "off")
 
-	// CSP header with dynamic frame-ancestors
-	hostBase := getClientHost(c.Request)
-	isIP := isIPAddress(hostBase)
-
-	var frameAncestors string
-	if isIP {
-		frameAncestors = fmt.Sprintf("'self' http://%s:* https://%s:*", hostBase, hostBase)
-	} else {
-		frameAncestors = fmt.Sprintf("'self' https://%s:* http://%s:*", hostBase, hostBase)
-	}
-
-	// script-src uses 'self' only — the SPA bundles all JS into external files, no
-	// inline <script> tags needed at runtime. style-src keeps 'unsafe-inline' because
-	// Vue scoped styles inject inline <style> tags into the DOM.
-	c.Header("Content-Security-Policy",
-		fmt.Sprintf("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors %s; base-uri 'self'; form-action 'self'", frameAncestors))
+	// Cross-port fnOS embedding is opt-in through the administrator-managed
+	// FNOS_FRAME_ANCESTOR_HOSTS allowlist; the request Host is never trusted.
+	frameAncestors := frameAncestorsForHosts(os.Getenv("FNOS_FRAME_ANCESTOR_HOSTS"), config.IsGatewayMode())
+	c.Header("Content-Security-Policy", fmt.Sprintf("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors %s; base-uri 'self'; form-action 'self'", frameAncestors))
 
 	c.Next()
+}
+
+// frameAncestorsForHosts accepts only an explicit administrator-managed host
+// allowlist. The request Host header is never trusted as an embedding origin.
+// Values are comma-separated hostnames/IPs (ports are intentionally omitted;
+// the policy permits any port on those explicitly trusted hosts).
+func frameAncestorsForHosts(raw string, gatewayMode bool) string {
+	if !gatewayMode {
+		return "'self'"
+	}
+	hosts := make(map[string]struct{})
+	for _, item := range strings.Split(raw, ",") {
+		host := strings.TrimSpace(strings.ToLower(item))
+		if host == "" {
+			continue
+		}
+		if strings.ContainsAny(host, " /\\\\;'\"\t\r\n") || strings.Contains(host, "*") {
+			continue
+		}
+		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+			if ip.To4() == nil {
+				host = "[" + ip.String() + "]"
+			} else {
+				host = ip.String()
+			}
+		} else {
+			host = strings.TrimSuffix(host, ".")
+			if len(host) > 253 {
+				continue
+			}
+			valid := true
+			for _, label := range strings.Split(host, ".") {
+				if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+					valid = false
+					break
+				}
+				for _, r := range label {
+					if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+						valid = false
+						break
+					}
+				}
+				if !valid {
+					break
+				}
+			}
+			if !valid {
+				continue
+			}
+		}
+		hosts[host] = struct{}{}
+	}
+	if len(hosts) == 0 {
+		return "'self'"
+	}
+	ordered := make([]string, 0, len(hosts))
+	for host := range hosts {
+		ordered = append(ordered, host)
+	}
+	sort.Strings(ordered)
+	ancestors := []string{"'self'"}
+	for _, host := range ordered {
+		ancestors = append(ancestors, "http://"+host+":*", "https://"+host+":*")
+	}
+	return strings.Join(ancestors, " ")
+}
+
+// setFrameOptions keeps the legacy header in standalone mode. In gateway mode,
+ // CSP frame-ancestors is required because SAMEORIGIN also blocks same-host
+ // embedding through a different port.
+func setFrameOptions(headers http.Header, gatewayMode bool) {
+	if gatewayMode {
+		headers.Del("X-Frame-Options")
+		return
+	}
+	headers.Set("X-Frame-Options", "SAMEORIGIN")
+}
+
+// isHTTPSRequest trusts X-Forwarded-Proto only when the server is running
+// behind the fnOS gateway over its configured gateway socket. In standalone
+// mode, forwarded headers are client-controlled and must not enable HSTS.
+func isHTTPSRequest(r *http.Request, trustGatewayHeader bool) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return trustGatewayHeader && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
 func getClientHost(r *http.Request) string {

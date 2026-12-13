@@ -1,18 +1,19 @@
 package services
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/sushazhi/fnos-logmanager/internal/config"
 	"github.com/sushazhi/fnos-logmanager/internal/utils"
+	"golang.org/x/sys/unix"
 )
 
 // WebSocket operation types (mirrors frontend protocol).
@@ -81,48 +82,36 @@ func (t *wsConnTracker) release(ip string) {
 	}
 }
 
-// wsConnCount is a per-IP connection counter using atomic.
+// wsConnCount tracks active connections per IP. Keep the check and increment
+// under one lock so rejected upgrades never consume a slot and concurrent
+// disconnects cannot delete a newly-created counter.
 type wsConnCount struct {
 	mu     sync.Mutex
-	counts map[string]*atomicInt
+	counts map[string]int
 	max    int
 }
 
-type atomicInt struct {
-	v int32
-}
-
 func newWSConnCount(max int) *wsConnCount {
-	return &wsConnCount{
-		counts: make(map[string]*atomicInt),
-		max:    max,
-	}
+	return &wsConnCount{counts: make(map[string]int), max: max}
 }
 
 func (w *wsConnCount) inc(ip string) bool {
 	w.mu.Lock()
-	a, ok := w.counts[ip]
-	if !ok {
-		a = &atomicInt{}
-		w.counts[ip] = a
+	defer w.mu.Unlock()
+	if w.counts[ip] >= w.max {
+		return false
 	}
-	w.mu.Unlock()
-	n := atomic.AddInt32(&a.v, 1)
-	return int(n) <= w.max
+	w.counts[ip]++
+	return true
 }
 
 func (w *wsConnCount) dec(ip string) {
 	w.mu.Lock()
-	a, ok := w.counts[ip]
-	w.mu.Unlock()
-	if !ok {
-		return
-	}
-	n := atomic.AddInt32(&a.v, -1)
-	if n <= 0 {
-		w.mu.Lock()
+	defer w.mu.Unlock()
+	if count := w.counts[ip]; count <= 1 {
 		delete(w.counts, ip)
-		w.mu.Unlock()
+	} else {
+		w.counts[ip] = count - 1
 	}
 }
 
@@ -228,6 +217,7 @@ func ServeLogStreamWS(w http.ResponseWriter, r *http.Request) {
 	defer heartbeatTicker.Stop()
 
 	client := &logStreamClient{ws: conn, cancel: make(chan struct{})}
+	logStreamClients.Store(conn, client)
 	defer cleanupLogStream(client)
 
 	// Message handler goroutine
@@ -239,7 +229,11 @@ func ServeLogStreamWS(w http.ResponseWriter, r *http.Request) {
 				close(msgCh)
 				return
 			}
-			msgCh <- msg
+			select {
+			case msgCh <- msg:
+			case <-client.cancel:
+				return
+			}
 		}
 	}()
 
@@ -294,23 +288,19 @@ func handleLogStreamMessage(conn *websocket.Conn, msg []byte, client *logStreamC
 			return currentPollC
 		}
 
-		// Security check
-		if !utils.IsAllowedPath(message.FilePath, config.Get().LogDirs) {
-			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "Path not allowed"})
+		// Open through the same pinned-directory, O_NOFOLLOW helper used by
+		// ordinary log reads. A path check followed by os.Stat would leave a
+		// symlink-substitution window before the stream starts.
+		f, parentFD, _, err := openUserLogFile("", message.FilePath, unix.O_RDONLY)
+		if err != nil {
+			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "文件不可读或路径不允许"})
 			return currentPollC
 		}
-
-		// FIX(bug 24): capture the stat result and reuse it; the previous
-		// code re-ran os.Stat and ignored its error, leaving info possibly
-		// nil (nil-pointer panic on info.Size()). We only accept regular
-		// files.
-		info, err := os.Stat(message.FilePath)
-		if err != nil || !info.Mode().IsRegular() {
-			if os.IsNotExist(err) {
-				conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "File not found"})
-			} else {
-				conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "文件不可读"})
-			}
+		info, statErr := f.Stat()
+		_ = f.Close()
+		_ = unix.Close(parentFD)
+		if statErr != nil || !info.Mode().IsRegular() {
+			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "文件不可读"})
 			return currentPollC
 		}
 
@@ -324,8 +314,6 @@ func handleLogStreamMessage(conn *websocket.Conn, msg []byte, client *logStreamC
 
 		newTicker := time.NewTicker(time.Duration(pollInterval) * time.Millisecond)
 		pollC := newTicker.C
-
-		logStreamClients.Store(conn, client)
 
 		// FIX(bug 22): track the active ticker on the client so cleanup can
 		// stop it, instead of spawning a goroutine that leaks (the old
@@ -345,7 +333,6 @@ func handleLogStreamMessage(conn *websocket.Conn, msg []byte, client *logStreamC
 
 	case "unsubscribe":
 		client.filePath = ""
-		logStreamClients.Delete(conn)
 		if client.pollTicker != nil {
 			client.pollTicker.Stop()
 			client.pollTicker = nil
@@ -361,17 +348,21 @@ func pollLogFile(client *logStreamClient) {
 		return
 	}
 
-	info, err := os.Stat(client.filePath)
+	f, parentFD, _, err := openUserLogFile("", client.filePath, unix.O_RDONLY)
 	if err != nil {
 		if os.IsNotExist(err) {
 			client.wsWriteJSON(map[string]interface{}{
 				"type":     wsTypeFileDeleted,
 				"filePath": client.filePath,
 			})
-			// FIX(bug 23): use the once-guarded stop() so a later poll (if the
-			// ticker still fires once more) cannot panic on double close.
 			client.stop()
 		}
+		return
+	}
+	defer f.Close()
+	defer unix.Close(parentFD)
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
 		return
 	}
 
@@ -401,13 +392,7 @@ func pollLogFile(client *logStreamClient) {
 		}
 
 		buf := make([]byte, readSize)
-		f, err := os.Open(client.filePath)
-		if err != nil {
-			return
-		}
-
-		n, err := f.ReadAt(buf, client.lastSize)
-		f.Close()
+		n, _ := f.ReadAt(buf, client.lastSize)
 		if n == 0 {
 			// Nothing read (e.g. file shrank between stat and open) — do not
 			// advance lastSize, just retry next poll.
@@ -445,9 +430,9 @@ func cleanupLogStream(client *logStreamClient) {
 func CloseLogStreamWS() {
 	logStreamClients.Range(func(key, value interface{}) bool {
 		if client, ok := value.(*logStreamClient); ok {
-			client.ws.WriteMessage(websocket.CloseMessage,
-				websocket.FormatCloseMessage(1001, "Server shutting down"))
-			client.ws.Close()
+			// Closing the connection is safe alongside the handler's writer;
+			// do not issue a concurrent Gorilla WebSocket write here.
+			_ = client.ws.Close()
 		}
 		return true
 	})
@@ -459,11 +444,76 @@ func CloseLogStreamWS() {
 
 // dockerStreamClient represents a docker log follow WebSocket client.
 type dockerStreamClient struct {
-	ws              *websocket.Conn
-	container       string
-	dockerProcess   *exec.Cmd
-	cancel          chan struct{}
-	intentionalKill atomic.Bool // set to true when unsubscribe kills the process
+	ws               *websocket.Conn
+	container        string
+	dockerProcess    *exec.Cmd
+	processCancel    context.CancelFunc
+	processGeneration uint64
+	processMu        sync.Mutex
+	cancel           chan struct{}
+	cancelOnce       sync.Once
+	writeMu          sync.Mutex
+}
+
+// stopDockerStreamProcess invalidates the current subscription before stopping
+// its process. The process Wait goroutine then knows it belongs to an old
+// generation and cannot affect a replacement subscription.
+func stopDockerStreamProcess(client *dockerStreamClient) {
+	client.processMu.Lock()
+	client.processGeneration++
+	cmd := client.dockerProcess
+	cancel := client.processCancel
+	client.dockerProcess = nil
+	client.processCancel = nil
+	client.processMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
+func cleanupDockerStream(client *dockerStreamClient) {
+	client.cancelOnce.Do(func() { close(client.cancel) })
+	stopDockerStreamProcess(client)
+	dockerStreamClients.Delete(client.ws)
+	_ = client.ws.Close()
+}
+
+func (c *dockerStreamClient) writeJSON(v interface{}) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.ws == nil {
+		return nil
+	}
+	c.ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	return c.ws.WriteJSON(v)
+}
+
+func (c *dockerStreamClient) writeJSONForGeneration(generation uint64, v interface{}) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	c.processMu.Lock()
+	current := c.processGeneration == generation
+	c.processMu.Unlock()
+	if !current || c.ws == nil {
+		return nil
+	}
+	c.ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	return c.ws.WriteJSON(v)
+}
+
+func (c *dockerStreamClient) writeMessage(messageType int, data []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.ws == nil {
+		return nil
+	}
+	c.ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	return c.ws.WriteMessage(messageType, data)
 }
 
 var (
@@ -497,7 +547,10 @@ func ServeDockerStreamWS(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("docker stream WebSocket client connected", "clientIP", clientIP)
 
-	conn.WriteJSON(map[string]string{"type": wsTypeConnected})
+	client := &dockerStreamClient{ws: conn, cancel: make(chan struct{})}
+	dockerStreamClients.Store(conn, client)
+	defer cleanupDockerStream(client)
+	client.writeJSON(map[string]string{"type": wsTypeConnected})
 
 	cfg := DefaultWSConfig()
 	conn.SetReadLimit(cfg.ReadLimit)
@@ -510,9 +563,6 @@ func ServeDockerStreamWS(w http.ResponseWriter, r *http.Request) {
 	heartbeatTicker := time.NewTicker(cfg.HeartbeatInterval)
 	defer heartbeatTicker.Stop()
 
-	client := &dockerStreamClient{ws: conn, cancel: make(chan struct{})}
-	defer cleanupDockerStream(client)
-
 	// Message handler goroutine
 	msgCh := make(chan []byte, 16)
 	go func() {
@@ -522,7 +572,11 @@ func ServeDockerStreamWS(w http.ResponseWriter, r *http.Request) {
 				close(msgCh)
 				return
 			}
-			msgCh <- msg
+			select {
+			case msgCh <- msg:
+			case <-client.cancel:
+				return
+			}
 		}
 	}()
 
@@ -535,8 +589,7 @@ func ServeDockerStreamWS(w http.ResponseWriter, r *http.Request) {
 			handleDockerStreamMessage(conn, msg, client)
 
 		case <-heartbeatTicker.C:
-			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			if err := client.writeMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
 
@@ -552,53 +605,58 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 		Container string `json:"container"`
 	}
 	if err := json.Unmarshal(msg, &message); err != nil {
-		conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "Invalid message format"})
+		client.writeJSON(map[string]string{"type": wsTypeError, "message": "Invalid message format"})
 		return
 	}
 
 	switch message.Type {
 	case "ping":
-		conn.WriteJSON(map[string]string{"type": wsTypePong})
+		client.writeJSON(map[string]string{"type": wsTypePong})
 
 	case "subscribe":
 		if message.Container == "" {
-			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "Missing container name"})
+			client.writeJSON(map[string]string{"type": wsTypeError, "message": "Missing container name"})
 			return
 		}
 
 		if !utils.IsValidContainerName(message.Container) {
-			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": "Invalid container name"})
+			client.writeJSON(map[string]string{"type": wsTypeError, "message": "Invalid container name"})
 			return
 		}
 
-		// Kill existing process if any
-		if client.dockerProcess != nil && client.dockerProcess.Process != nil {
-			client.dockerProcess.Process.Kill()
-		}
+		// Replace only the previous subscription; do not cancel the WebSocket.
+		stopDockerStreamProcess(client)
 
 		client.container = message.Container
-
-		cmd := exec.Command("docker", "logs", "--tail", "0", message.Container, "-f")
+		processCtx, processCancel := context.WithCancel(context.Background())
+		cmd := exec.CommandContext(processCtx, "docker", "logs", "--tail", "0", message.Container, "-f")
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
-			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
+			processCancel()
+			client.writeJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
 			return
 		}
 		stderr, err := cmd.StderrPipe()
 		if err != nil {
-			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
+			processCancel()
+			client.writeJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
 			return
 		}
 
 		if err := cmd.Start(); err != nil {
-			conn.WriteJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
+			processCancel()
+			client.writeJSON(map[string]string{"type": wsTypeError, "message": err.Error()})
 			return
 		}
 
+		client.processMu.Lock()
+		client.processGeneration++
+		generation := client.processGeneration
 		client.dockerProcess = cmd
-		dockerStreamClients.Store(conn, client)
-
-		conn.WriteJSON(map[string]interface{}{
+		client.processCancel = processCancel
+		client.processMu.Unlock()
+		client.container = message.Container
+		client.writeJSON(map[string]interface{}{
 			"type":      wsTypeSubscribed,
 			"container": message.Container,
 		})
@@ -610,7 +668,7 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 				n, err := stdout.Read(buf)
 				if n > 0 {
 					content := utils.FilterSensitiveInfo(string(buf[:n]))
-					conn.WriteJSON(map[string]interface{}{
+					client.writeJSONForGeneration(generation, map[string]interface{}{
 						"type":    wsTypeData,
 						"content": content,
 					})
@@ -628,7 +686,7 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 				n, err := stderr.Read(buf)
 				if n > 0 {
 					content := utils.FilterSensitiveInfo(string(buf[:n]))
-					conn.WriteJSON(map[string]interface{}{
+					client.writeJSONForGeneration(generation, map[string]interface{}{
 						"type":    wsTypeData,
 						"content": content,
 					})
@@ -639,53 +697,45 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 			}
 		}()
 
-		// Wait for process in background
+		// Each Wait goroutine is scoped to one subscription generation. An old
+		// process exiting after a resubscribe must not terminate the new stream.
 		go func() {
-			_ = cmd.Wait()
-			// Only send "process exited" if NOT intentionally killed via unsubscribe.
-			// ProcessState.Exited() is unreliable here — on Linux, SIGKILL causes
-			// Exited() to return false, making the old guard condition always true.
-			if !client.intentionalKill.Load() {
-				conn.WriteJSON(map[string]interface{}{
+			waitErr := cmd.Wait()
+			processCancel()
+			client.processMu.Lock()
+			current := client.processGeneration == generation
+			if current {
+				client.dockerProcess = nil
+				client.processCancel = nil
+			}
+			client.processMu.Unlock()
+			if current && waitErr != nil {
+				client.writeJSONForGeneration(generation, map[string]interface{}{
 					"type":    wsTypeError,
 					"message": "Docker process exited",
 				})
 			}
-			close(client.cancel)
 		}()
 
 		slog.Info("client subscribed to docker stream", "container", message.Container)
 
 	case "unsubscribe":
-		client.intentionalKill.Store(true)
-		if client.dockerProcess != nil && client.dockerProcess.Process != nil {
-			client.dockerProcess.Process.Kill()
-		}
-		client.dockerProcess = nil
+		stopDockerStreamProcess(client)
 		client.container = ""
-		dockerStreamClients.Delete(conn)
-		conn.WriteJSON(map[string]string{"type": wsTypeUnsubscribed})
+		client.writeJSON(map[string]string{"type": wsTypeUnsubscribed})
 	}
 }
 
-func cleanupDockerStream(client *dockerStreamClient) {
-	if client.dockerProcess != nil && client.dockerProcess.Process != nil {
-		client.dockerProcess.Process.Kill()
-	}
-	dockerStreamClients.Delete(client.ws)
-	client.ws.Close()
-}
+
 
 // CloseDockerStreamWS closes all docker stream connections.
 func CloseDockerStreamWS() {
 	dockerStreamClients.Range(func(key, value interface{}) bool {
 		if client, ok := value.(*dockerStreamClient); ok {
-			if client.dockerProcess != nil && client.dockerProcess.Process != nil {
-				client.dockerProcess.Process.Kill()
-			}
-			client.ws.WriteMessage(websocket.CloseMessage,
+			stopDockerStreamProcess(client)
+			_ = client.writeMessage(websocket.CloseMessage,
 				websocket.FormatCloseMessage(1001, "Server shutting down"))
-			client.ws.Close()
+			_ = client.ws.Close()
 		}
 		return true
 	})

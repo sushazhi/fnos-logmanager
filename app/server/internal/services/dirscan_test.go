@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"sync/atomic"
 	"time"
 )
 
@@ -155,5 +156,76 @@ func TestDirScanResultMetaForAvoidsRestat(t *testing.T) {
 	// 未缓存且文件不存在时必须返回 false，让调用方跳过而不是塞入零值条目。
 	if _, ok := scan.metaFor("/tmp/definitely-missing-xyz.log"); ok {
 		t.Error("expected ok=false for a missing file")
+	}
+}
+
+
+func TestScanDirResultDoesNotCacheIncompleteInventory(t *testing.T) {
+	root := scanTestDir(t)
+	badPath := filepath.Join(root, "changing-path")
+	if err := os.WriteFile(badPath, []byte("not a directory"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	InvalidateDirScanCache()
+	first := ScanDirResult(badPath)
+	if first.Err == nil {
+		t.Fatal("expected an error when scanning a regular file as a directory")
+	}
+
+	if err := os.Remove(badPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(badPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeScanTestFile(t, badPath, "recovered.log", 4)
+
+	second := ScanDirResult(badPath)
+	if second.Err != nil {
+		t.Fatalf("recovered scan returned error: %v", second.Err)
+	}
+	if len(second.LogFiles) != 1 {
+		t.Fatalf("recovered scan found %d logs, want 1", len(second.LogFiles))
+	}
+}
+
+func TestScanDirResultInvalidationDoesNotPublishStaleInflightResult(t *testing.T) {
+	root := scanTestDir(t)
+	originalWalk := dirScanWalk
+	defer func() { dirScanWalk = originalWalk }()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	dirScanWalk = func(string) *dirScanResult {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+			return &dirScanResult{Exists: true, LogFiles: []string{"stale.log"}}
+		}
+		return &dirScanResult{Exists: true, LogFiles: []string{"fresh.log"}}
+	}
+
+	InvalidateDirScanCache()
+	firstDone := make(chan *dirScanResult, 1)
+	go func() { firstDone <- ScanDirResult(root) }()
+	<-started
+
+	// Invalidation must allow a new-generation scan to start even while the
+	// previous generation is still running.
+	InvalidateDirScanCache()
+	fresh := ScanDirResult(root)
+	if len(fresh.LogFiles) != 1 || fresh.LogFiles[0] != "fresh.log" {
+		t.Fatalf("new-generation scan = %v, want fresh.log", fresh.LogFiles)
+	}
+
+	close(release)
+	first := <-firstDone
+	if len(first.LogFiles) != 1 || first.LogFiles[0] != "fresh.log" {
+		t.Fatalf("caller waiting on stale scan received %v, want fresh.log", first.LogFiles)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("walk calls = %d, want 2", got)
 	}
 }

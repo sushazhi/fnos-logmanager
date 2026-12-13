@@ -2,9 +2,11 @@ package services
 
 import (
 	"bufio"
+	"errors"
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -19,6 +21,7 @@ import (
 	"github.com/sushazhi/fnos-logmanager/internal/notify"
 	"github.com/sushazhi/fnos-logmanager/internal/types"
 	"github.com/sushazhi/fnos-logmanager/internal/utils"
+	"golang.org/x/sys/unix"
 )
 
 // Log extensions to consider as log files
@@ -179,36 +182,30 @@ const findFilesHardCap = 100000
 func findFiles(dir string, filterFn func(string) bool, limit int) ([]string, error) {
 	var results []string
 
-	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			// Skip permission errors
-			if os.IsPermission(err) {
-				return nil
-			}
-			return err
+	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			// Any unreadable subtree makes the inventory incomplete. In
+			// particular, destructive callers must never act on partial results.
+			return walkErr
 		}
-		// Skip symlinks to prevent traversal outside the allowed directory tree
-		if info.Mode()&os.ModeSymlink != 0 {
+		// WalkDir does not follow symlinks; skip them explicitly as well.
+		if entry.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		// Skip known non-log directories to avoid scanning package caches
-		if info.IsDir() && isIgnoredLogDir(info.Name()) {
+		if entry.IsDir() && isIgnoredLogDir(entry.Name()) {
 			return filepath.SkipDir
 		}
-		if !info.IsDir() && filterFn(info.Name()) {
+		if !entry.IsDir() && filterFn(entry.Name()) {
 			results = append(results, path)
-			// Hard safety cap: stop collecting once we exceed it. This is far
-			// above any real log count and only guards against unbounded memory
-			// from a pathological directory tree.
 			if len(results) >= findFilesHardCap {
-				return filepath.SkipDir
+				return fmt.Errorf("日志扫描超过安全上限 %d", findFilesHardCap)
 			}
 		}
 		return nil
 	})
 
 	if err != nil {
-		return results, nil
+		return results, err
 	}
 	return results, nil
 }
@@ -300,9 +297,9 @@ func GetAppNames() ([]string, error) {
 			continue
 		}
 
-		files, err := findFiles(normalizedDir, isLogFile, 10000)
+		files, err := findFiles(normalizedDir, isLogFile, findFilesHardCap)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("扫描应用名称目录 %s 失败: %w", normalizedDir, err)
 		}
 
 		for _, file := range files {
@@ -392,6 +389,9 @@ func ListLogFiles(dir string, limit int, uid string) ([]types.LogFile, error) {
 		if scan == nil {
 			continue
 		}
+		if scan.Err != nil {
+			return nil, scan.Err
+		}
 
 		// 一次遍历同时拿到日志与归档（归档仅在浏览具体目录时展示）。
 		files := scan.LogFiles
@@ -452,7 +452,7 @@ func ListArchiveFiles(limit int) ([]types.ArchiveFile, error) {
 
 		files, err := findFiles(normalizedDir, isArchiveFile, limit)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("扫描归档目录 %s 失败: %w", normalizedDir, err)
 		}
 
 		for _, file := range files {
@@ -480,6 +480,7 @@ func ListArchiveFiles(limit int) ([]types.ArchiveFile, error) {
 // ListLargeLogFiles lists log files above a size threshold.
 func ListLargeLogFiles(thresholdBytes int64, limit int) ([]types.LogFile, error) {
 	var results []types.LogFile
+	var scanErrors []error
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 
@@ -496,8 +497,11 @@ func ListLargeLogFiles(thresholdBytes int64, limit int) ([]types.LogFile, error)
 				return
 			}
 
-			files, err := findFiles(normalizedDir, isLogFile, limit*2)
+			files, err := findFiles(normalizedDir, isLogFile, findFilesHardCap)
 			if err != nil {
+				mu.Lock()
+				scanErrors = append(scanErrors, fmt.Errorf("扫描大文件目录 %s 失败: %w", normalizedDir, err))
+				mu.Unlock()
 				return
 			}
 
@@ -520,6 +524,9 @@ func ListLargeLogFiles(thresholdBytes int64, limit int) ([]types.LogFile, error)
 		}(dir)
 	}
 	wg.Wait()
+	if len(scanErrors) > 0 {
+		return nil, errors.Join(scanErrors...)
+	}
 
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].Size > results[j].Size
@@ -540,6 +547,7 @@ func SearchLogFilesByName(pattern string, limit int) ([]types.LogFile, error) {
 	}
 
 	var results []types.LogFile
+	var scanErrors []error
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 
@@ -558,8 +566,11 @@ func SearchLogFilesByName(pattern string, limit int) ([]types.LogFile, error) {
 
 			files, err := findFiles(normalizedDir, func(name string) bool {
 				return isLogFile(name) && re.MatchString(name)
-			}, limit)
+			}, findFilesHardCap)
 			if err != nil {
+				mu.Lock()
+				scanErrors = append(scanErrors, fmt.Errorf("搜索日志目录 %s 失败: %w", normalizedDir, err))
+				mu.Unlock()
 				return
 			}
 
@@ -583,6 +594,9 @@ func SearchLogFilesByName(pattern string, limit int) ([]types.LogFile, error) {
 		}(dir)
 	}
 	wg.Wait()
+	if len(scanErrors) > 0 {
+		return nil, errors.Join(scanErrors...)
+	}
 
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].Modified.After(results[j].Modified)
@@ -601,6 +615,9 @@ func GetLogStats() (types.LogStats, error) {
 	// 每个目录只遍历一次（并按 TTL 缓存），与 /api/dirs 共享同一次扫描，
 	// 避免首页两个接口并发触发时对同一棵树重复扫描。
 	for _, scan := range scanDirsParallel(config.Get().LogDirs) {
+		if scan.Err != nil {
+			return types.LogStats{}, scan.Err
+		}
 		stats.TotalLogs += len(scan.LogFiles)
 		stats.TotalSize += scan.LogSize
 		stats.LargeFiles += scan.LargeLogFiles
@@ -615,79 +632,50 @@ func GetLogStats() (types.LogStats, error) {
 // Caller MUST have already validated the path (e.g. verified it is a regular file
 // opened by a process via /proc/<pid>/fd). Performs symlink and regular-file checks.
 func ReadLogFileAt(filePath string, options types.ReadLogOptions) (types.ReadLogResult, error) {
-	normalizedPath := utils.SafePath(filePath)
-	if normalizedPath == "" {
-		return types.ReadLogResult{}, fmt.Errorf("不允许访问此文件")
+	if options.Offset < 0 {
+		options.Offset = 0
 	}
-	// 拒绝符号链接，防止指向任意文件
-	if utils.IsSymlinkPath(normalizedPath) {
-		return types.ReadLogResult{}, fmt.Errorf("不允许通过符号链接读取")
-	}
-
-	info, err := os.Stat(normalizedPath)
-	if err != nil {
-		return types.ReadLogResult{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return types.ReadLogResult{}, fmt.Errorf("不是有效的常规文件")
-	}
+	normalized := utils.SafePath(filePath)
+	if normalized == "" { return types.ReadLogResult{}, fmt.Errorf("不允许访问此文件") }
+	parentFD, err := openRestoreDir(filepath.Dir(normalized), false)
+	if err != nil { return types.ReadLogResult{}, err }
+	defer unix.Close(parentFD)
+	fd, err := unix.Openat(parentFD, filepath.Base(normalized), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil { return types.ReadLogResult{}, err }
+	f := os.NewFile(uintptr(fd), normalized)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil { return types.ReadLogResult{}, err }
+	if !info.Mode().IsRegular() { return types.ReadLogResult{}, fmt.Errorf("不是有效的常规文件") }
 
 	maxLines := options.MaxLines
-	if maxLines <= 0 {
-		maxLines = config.Get().LogFile.MaxPreviewLines
-	}
+	if maxLines <= 0 { maxLines = config.Get().LogFile.MaxPreviewLines }
 	maxPreviewBytes := config.Get().LogFile.MaxPreviewBytes
-
-	// Small file: read entirely into memory
 	if info.Size() <= maxPreviewBytes {
-		data, err := os.ReadFile(normalizedPath)
-		if err != nil {
-			return types.ReadLogResult{}, err
-		}
-
+		data, err := io.ReadAll(io.LimitReader(f, maxPreviewBytes+1))
+		if err != nil { return types.ReadLogResult{}, err }
 		content := string(data)
 		allLines := strings.Split(content, "\n")
-		// FIX(bug 21): report a line count consistent with the streaming path.
-		// strings.Split includes a phantom trailing empty element when the file
-		// ends with "\n" (e.g. "a\nb\n" -> ["a","b",""]), and an empty file counts
-		// as 1. Normalize so empty file = 0 and a trailing newline is not a line.
 		totalLines := countLinesInContent(content)
-
 		var selectedLines []string
 		var truncated bool
-
 		if options.Tail {
 			start := 0
-			if totalLines > maxLines {
-				start = totalLines - maxLines
-				truncated = true
-			}
+			if totalLines > maxLines { start = totalLines-maxLines; truncated = true }
 			selectedLines = allLines[start:]
 		} else {
-			end := options.Offset + maxLines
-			if end > totalLines {
-				end = totalLines
-			}
+			end := totalLines
 			if options.Offset < totalLines {
+				if maxLines < totalLines-options.Offset {
+					end = options.Offset + maxLines
+				}
 				selectedLines = allLines[options.Offset:end]
 			}
-			if end < totalLines {
-				truncated = true
-			}
+			if end < totalLines { truncated = true }
 		}
-
-		return types.ReadLogResult{
-			Content:       utils.FilterSensitiveInfo(strings.Join(selectedLines, "\n")),
-			TotalLines:    totalLines,
-			Size:          info.Size(),
-			SizeFormatted: utils.FormatBytes(info.Size()),
-			Truncated:     truncated,
-			HasMore:       truncated,
-		}, nil
+		return types.ReadLogResult{Content: utils.FilterSensitiveInfo(strings.Join(selectedLines, "\n")), TotalLines: totalLines, Size: info.Size(), SizeFormatted: utils.FormatBytes(info.Size()), Truncated: truncated, HasMore: truncated}, nil
 	}
-
-	// Large file: stream read
-	return readLargeFileStreaming(normalizedPath, options, info.Size())
+	return readLargeFileStreaming(f, options, info.Size())
 }
 
 // countLinesInContent returns the number of lines in a string, where an empty
@@ -704,86 +692,93 @@ func countLinesInContent(s string) int {
 	return n
 }
 
-// ReadLogFile reads content from a log file.
+// openUserLogParent pins an authorized parent directory and returns its leaf.
+func openUserLogParent(uid, filePath string) (int, string, error) {
+	normalized := utils.SafePath(filePath)
+	if normalized == "" || !IsAllowedPathForUser(uid, filePath) { return -1, "", fmt.Errorf("不允许访问此文件") }
+	roots := append([]string{}, config.Get().LogDirs...)
+	roots = append(roots, UserAuthorizedDirs(uid)...)
+	for _, root := range roots {
+		root = utils.SafePath(root)
+		if root == "" { continue }
+		rel, err := filepath.Rel(root, normalized)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) { continue }
+		fd, err := openRestoreDir(filepath.Dir(normalized), false)
+		if err != nil { return -1, "", err }
+		return fd, filepath.Base(normalized), nil
+	}
+	return -1, "", fmt.Errorf("不允许访问此文件")
+}
+
+func openUserLogFile(uid, filePath string, flags int) (*os.File, int, string, error) {
+	parentFD, leaf, err := openUserLogParent(uid, filePath)
+	if err != nil { return nil, -1, "", err }
+	fd, err := unix.Openat(parentFD, leaf, flags|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil { _ = unix.Close(parentFD); return nil, -1, "", err }
+	f := os.NewFile(uintptr(fd), filePath)
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = f.Close(); _ = unix.Close(parentFD)
+		if err != nil { return nil, -1, "", err }
+		return nil, -1, "", fmt.Errorf("不是有效的常规文件")
+	}
+	return f, parentFD, leaf, nil
+}
+
+// ReadLogFile reads content through a no-follow descriptor pinned to an
+// authorized directory, avoiding a path re-open after validation.
 func ReadLogFile(filePath string, options types.ReadLogOptions, uid string) (types.ReadLogResult, error) {
-	normalizedPath := utils.SafePath(filePath)
-	if normalizedPath == "" || !IsAllowedPathForUser(uid, filePath) {
-		return types.ReadLogResult{}, fmt.Errorf("不允许访问此文件")
+	if options.Offset < 0 {
+		options.Offset = 0
 	}
-
-	info, err := os.Stat(normalizedPath)
-	if err != nil {
-		return types.ReadLogResult{}, err
-	}
-	if info.IsDir() {
-		return types.ReadLogResult{}, fmt.Errorf("不是有效的文件")
-	}
-
+	f, parentFD, _, err := openUserLogFile(uid, filePath, unix.O_RDONLY)
+	if err != nil { return types.ReadLogResult{}, err }
+	defer f.Close()
+	defer unix.Close(parentFD)
+	info, err := f.Stat()
+	if err != nil { return types.ReadLogResult{}, err }
 	maxLines := options.MaxLines
-	if maxLines <= 0 {
-		maxLines = config.Get().LogFile.MaxPreviewLines
-	}
+	if maxLines <= 0 { maxLines = config.Get().LogFile.MaxPreviewLines }
 	maxPreviewBytes := config.Get().LogFile.MaxPreviewBytes
-
-	// Small file: read entirely into memory
 	if info.Size() <= maxPreviewBytes {
-		data, err := os.ReadFile(normalizedPath)
-		if err != nil {
-			return types.ReadLogResult{}, err
-		}
-
+		data, err := io.ReadAll(io.LimitReader(f, maxPreviewBytes+1))
+		if err != nil { return types.ReadLogResult{}, err }
 		content := string(data)
 		allLines := strings.Split(content, "\n")
 		totalLines := countLinesInContent(content)
-
 		var selectedLines []string
 		var truncated bool
-
 		if options.Tail {
 			start := 0
-			if totalLines > maxLines {
-				start = totalLines - maxLines
-				truncated = true
-			}
+			if totalLines > maxLines { start = totalLines-maxLines; truncated = true }
 			selectedLines = allLines[start:]
 		} else {
-			end := options.Offset + maxLines
-			if end > totalLines {
-				end = totalLines
-			}
+			end := totalLines
 			if options.Offset < totalLines {
+				if maxLines < totalLines-options.Offset {
+					end = options.Offset + maxLines
+				}
 				selectedLines = allLines[options.Offset:end]
 			}
-			if end < totalLines {
-				truncated = true
-			}
+			if end < totalLines { truncated = true }
 		}
-
-		return types.ReadLogResult{
-			Content:       strings.Join(selectedLines, "\n"),
-			TotalLines:    totalLines,
-			Size:          info.Size(),
-			SizeFormatted: utils.FormatBytes(info.Size()),
-			Truncated:     truncated,
-			HasMore:       truncated,
-		}, nil
+		return types.ReadLogResult{Content: utils.FilterSensitiveInfo(strings.Join(selectedLines, "\n")), TotalLines: totalLines, Size: info.Size(), SizeFormatted: utils.FormatBytes(info.Size()), Truncated: truncated, HasMore: truncated}, nil
 	}
-
-	// Large file: stream read
-	return readLargeFileStreaming(normalizedPath, options, info.Size())
+	return readLargeFileStreaming(f, options, info.Size())
 }
 
-func readLargeFileStreaming(filePath string, options types.ReadLogOptions, fileSize int64) (types.ReadLogResult, error) {
+func readLargeFileStreaming(f *os.File, options types.ReadLogOptions, fileSize int64) (types.ReadLogResult, error) {
+	if options.Offset < 0 {
+		options.Offset = 0
+	}
 	maxLines := options.MaxLines
 	if maxLines <= 0 {
 		maxLines = config.Get().LogFile.MaxPreviewLines
 	}
 
-	f, err := os.Open(filePath)
-	if err != nil {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return types.ReadLogResult{}, err
 	}
-	defer f.Close()
 
 	// FIX(bug 20): bufio.Scanner hard-caps a single line at its max buffer
 	// (1 MiB); an over-long line makes Scan() return false (ErrTooLong) and the
@@ -816,6 +811,9 @@ func readLargeFileStreaming(filePath string, options types.ReadLogOptions, fileS
 			}
 		}
 		if err != nil {
+			if err != io.EOF {
+				return types.ReadLogResult{}, fmt.Errorf("读取日志文件失败: %w", err)
+			}
 			break
 		}
 	}
@@ -825,7 +823,7 @@ func readLargeFileStreaming(filePath string, options types.ReadLogOptions, fileS
 	if options.Tail {
 		truncated = len(lineBuffer) < totalLines
 	} else {
-		truncated = (options.Offset + maxLines) < totalLines
+		truncated = options.Offset < totalLines && maxLines < totalLines-options.Offset
 	}
 
 	return types.ReadLogResult{
@@ -838,54 +836,22 @@ func readLargeFileStreaming(filePath string, options types.ReadLogOptions, fileS
 	}, nil
 }
 
-// TruncateLogFile empties a log file.
+// TruncateLogFile empties a regular log file without following symlinks.
 func TruncateLogFile(filePath string, uid string) error {
-	normalizedPath := utils.SafePath(filePath)
-	if normalizedPath == "" || !IsAllowedPathForUser(uid, filePath) {
-		return fmt.Errorf("不允许访问此文件")
-	}
-
-	info, err := os.Stat(normalizedPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("文件不存在")
-		}
-		return err
-	}
-	if info.IsDir() {
-		return fmt.Errorf("不能清空目录")
-	}
-
-	// Re-validate after Stat to prevent TOCTOU (symlink substitution between
-	// the initial check and the write operation).
-	if !IsAllowedPathForUser(uid, normalizedPath) {
-		return fmt.Errorf("不允许访问此文件")
-	}
-
-	return os.WriteFile(normalizedPath, []byte{}, 0644)
+	f, parentFD, _, err := openUserLogFile(uid, filePath, unix.O_WRONLY)
+	if err != nil { return err }
+	defer unix.Close(parentFD)
+	defer f.Close()
+	return unix.Ftruncate(int(f.Fd()), 0)
 }
 
-// DeleteLogFile deletes a log file.
+// DeleteLogFile removes a regular log file relative to a pinned parent directory.
 func DeleteLogFile(filePath string, uid string) error {
-	normalizedPath := utils.SafePath(filePath)
-	if normalizedPath == "" || !IsAllowedPathForUser(uid, filePath) {
-		return fmt.Errorf("不允许访问此文件")
-	}
-
-	info, err := os.Stat(normalizedPath)
-	if err != nil {
-		return err
-	}
-	if info.IsDir() {
-		return fmt.Errorf("不能删除目录")
-	}
-
-	// Re-validate after Stat (TOCTOU protection).
-	if !IsAllowedPathForUser(uid, normalizedPath) {
-		return fmt.Errorf("不允许访问此文件")
-	}
-
-	return os.Remove(normalizedPath)
+	f, parentFD, leaf, err := openUserLogFile(uid, filePath, unix.O_RDONLY)
+	if err != nil { return err }
+	_ = f.Close()
+	defer unix.Close(parentFD)
+	return unix.Unlinkat(parentFD, leaf, 0)
 }
 
 // GetDirInfo computes DirInfo (exists, log/archive counts, total size) for a single path.
@@ -914,6 +880,9 @@ func GetDirsInfo() ([]types.DirInfo, error) {
 
 	results := make([]types.DirInfo, 0, len(dirs))
 	for i, dir := range dirs {
+		if scans[i].Err != nil {
+			return nil, scans[i].Err
+		}
 		results = append(results, dirInfoFromScan(dir, scans[i]))
 	}
 
@@ -973,6 +942,7 @@ func CleanUninstalledLogs() (types.CleanLogResult, error) {
 		installedSet[strings.ToLower(app)] = true
 	}
 
+	var filesToTrash []string
 	for _, dir := range config.Get().LogDirs {
 		normalizedDir := utils.SafePath(dir)
 		if normalizedDir == "" {
@@ -982,30 +952,34 @@ func CleanUninstalledLogs() (types.CleanLogResult, error) {
 			continue
 		}
 
-		files, err := findFiles(normalizedDir, isLogFile, 50000)
+		files, err := findFiles(normalizedDir, isLogFile, findFilesHardCap)
 		if err != nil {
+			return result, fmt.Errorf("扫描待清理目录 %s 失败，未执行清理: %w", normalizedDir, err)
+		}
+		filesToTrash = append(filesToTrash, files...)
+	}
+
+	for _, file := range filesToTrash {
+		appName := extractAppNameFromPath(file)
+		if appName == "" || installedSet[strings.ToLower(appName)] || reservedAppDirs[appName] {
 			continue
 		}
-
-		for _, file := range files {
-			appName := extractAppNameFromPath(file)
-			if appName == "" || installedSet[strings.ToLower(appName)] || reservedAppDirs[appName] {
-				continue
-			}
-			// Recycle bin instead of hard delete, so every moved file stays
-			// restorable via the same manifest mechanism as the manual
-			// leftover clean.
-			trashDir := recycleDirForPath(file, defaultRecycleUID)
-			if err := moveToTrash(file, trashDir, file); err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
-			} else {
-				result.Cleaned++
-			}
+		// Recycle bin instead of hard delete, so every moved file stays
+		// restorable via the same manifest mechanism as the manual
+		// leftover clean.
+		trashDir := recycleDirForPath(file, defaultRecycleUID)
+		if err := moveToTrash(file, trashDir, file); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
+		} else {
+			result.Cleaned++
 		}
 	}
 
-	removed, nonEmpty := removeEmptyUninstalledDirs(config.Get().LogDirs, installedSet)
+	removed, nonEmpty, dirErr := removeEmptyUninstalledDirs(config.Get().LogDirs, installedSet)
 	result.Cleaned += removed
+	if dirErr != nil {
+		return result, dirErr
+	}
 
 	if len(nonEmpty) > 0 {
 		apps := make([]string, 0, len(nonEmpty))
@@ -1028,30 +1002,33 @@ func CleanUninstalledLogs() (types.CleanLogResult, error) {
 // upward after children are removed. Returns the number of removed dirs and,
 // per uninstalled app, the shallowest directory that is still non-empty after
 // cleaning (candidates for manual review, never removed here).
-func removeEmptyUninstalledDirs(dirs []string, installedSet map[string]bool) (int, map[string]string) {
+func removeEmptyUninstalledDirs(dirs []string, installedSet map[string]bool) (int, map[string]string, error) {
 	nonEmpty := map[string]string{}
-	removed := 0
+	var candidates []string
 
+	// Finish every traversal before deleting anything. A failed or partial
+	// walk must not be interpreted as proof that the remaining directories
+	// are safe to clean.
 	for _, dir := range dirs {
 		normalizedDir := utils.SafePath(dir)
 		if normalizedDir == "" {
 			continue
 		}
-		if _, err := os.Stat(normalizedDir); os.IsNotExist(err) {
-			continue
+		if _, err := os.Stat(normalizedDir); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return 0, nil, fmt.Errorf("检查卸载应用目录 %s 失败，未执行目录清理: %w", normalizedDir, err)
 		}
 
-		var candidates []string
-		walkErr := filepath.Walk(normalizedDir, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return nil // best effort: unreadable entries are not ours to judge
+		walkErr := filepath.WalkDir(normalizedDir, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
 			}
-			// Walk uses Lstat, so a symlink to a dir fails IsDir — both cases
-			// are excluded: links must never be followed or removed.
-			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
 				return nil
 			}
-			if isIgnoredLogDir(info.Name()) {
+			if isIgnoredLogDir(entry.Name()) {
 				return filepath.SkipDir
 			}
 			if path == normalizedDir {
@@ -1065,33 +1042,45 @@ func removeEmptyUninstalledDirs(dirs []string, installedSet map[string]bool) (in
 			return nil
 		})
 		if walkErr != nil {
-			slog.Warn("uninstalled-dir scan aborted", "dir", normalizedDir, "error", walkErr)
-			continue
-		}
-
-		// Reverse lexicographic order visits every child before its parent.
-		sort.Sort(sort.Reverse(sort.StringSlice(candidates)))
-		for _, d := range candidates {
-			entries, err := os.ReadDir(d)
-			if err != nil {
-				continue
-			}
-			if len(entries) > 0 {
-				appName := extractAppNameFromPath(d)
-				if prev, ok := nonEmpty[appName]; !ok || len(d) < len(prev) {
-					nonEmpty[appName] = d
-				}
-				continue
-			}
-			if err := os.Remove(d); err != nil {
-				slog.Debug("failed to remove empty uninstalled dir", "dir", d, "error", err)
-			} else {
-				removed++
-			}
+			return 0, nil, fmt.Errorf("扫描卸载应用目录 %s 失败，未执行目录清理: %w", normalizedDir, walkErr)
 		}
 	}
 
-	return removed, nonEmpty
+	// Preflight directory readability before the first destructive operation.
+	for _, dir := range candidates {
+		if _, err := os.ReadDir(dir); err != nil && !os.IsNotExist(err) {
+			return 0, nil, fmt.Errorf("检查卸载应用目录 %s 失败，未执行目录清理: %w", dir, err)
+		}
+	}
+
+	// Reverse lexicographic order visits every child before its parent.
+	sort.Sort(sort.Reverse(sort.StringSlice(candidates)))
+	removed := 0
+	for _, dir := range candidates {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return removed, nonEmpty, fmt.Errorf("读取卸载应用目录 %s 失败，目录清理可能不完整: %w", dir, err)
+		}
+		if len(entries) > 0 {
+			appName := extractAppNameFromPath(dir)
+			if prev, ok := nonEmpty[appName]; !ok || len(dir) < len(prev) {
+				nonEmpty[appName] = dir
+			}
+			continue
+		}
+		if err := os.Remove(dir); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return removed, nonEmpty, fmt.Errorf("删除空目录 %s 失败: %w", dir, err)
+		}
+		removed++
+	}
+
+	return removed, nonEmpty, nil
 }
 
 // notifyUninstalledLeftovers sends a reminder about non-empty leftover
@@ -1148,6 +1137,11 @@ func CleanLogFiles(options types.CleanLogOptions) (types.CleanLogResult, error) 
 		cutoffTime = time.Now().AddDate(0, 0, -*options.Days)
 	}
 
+	// Inventory every configured directory before changing anything. If a later
+	// scan fails, abort with zero files modified rather than partially cleaning
+	// earlier directories and reporting an incomplete operation.
+	var filesToClean []string
+	seen := make(map[string]struct{})
 	for _, dir := range config.Get().LogDirs {
 		normalizedDir := utils.SafePath(dir)
 		if normalizedDir == "" {
@@ -1160,17 +1154,8 @@ func CleanLogFiles(options types.CleanLogOptions) (types.CleanLogResult, error) 
 		files, err := findFiles(normalizedDir, func(name string) bool {
 			switch {
 			case options.Action == "delete":
-				// "删除" always removes both live logs and compressed archives,
-				// regardless of whether a day cutoff is set. Previously the
-				// no-days branch only matched .log files, so "删除全部" silently
-				// left every archive behind while the dated delete removed them.
 				return isArchiveFile(name) || isLogFile(name)
 			case options.Action == "truncate" && options.Days != nil:
-				// FIX(bug 4): "清空 + 按天数" must truncate the live log FILES
-				// older than the cutoff, never the compressed archives.
-				// Truncating a .gz/.zip to 0 bytes corrupts the archive while
-				// leaving every .log untouched. Archives are already size-bounded
-				// and are removed via the delete action, so exclude them here.
 				return isLogFile(name) && !isArchiveFile(name)
 			case options.Days != nil:
 				return isArchiveFile(name)
@@ -1179,42 +1164,52 @@ func CleanLogFiles(options types.CleanLogOptions) (types.CleanLogResult, error) 
 			}
 		}, 10000)
 		if err != nil {
+			return result, fmt.Errorf("扫描待清理目录 %s 失败，未执行清理: %w", normalizedDir, err)
+		}
+		for _, file := range files {
+			if _, ok := seen[file]; ok {
+				continue
+			}
+			seen[file] = struct{}{}
+			filesToClean = append(filesToClean, file)
+		}
+	}
+
+	for _, file := range filesToClean {
+		info, err := os.Stat(file)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: 无法读取文件状态: %s", file, err.Error()))
+			}
 			continue
 		}
 
-		for _, file := range files {
-			info, err := os.Stat(file)
-			if err != nil {
-				continue
-			}
+		if options.Action == "truncate" && options.ThresholdBytes != nil &&
+			info.Size() < *options.ThresholdBytes {
+			continue
+		}
+		if options.Days != nil && info.ModTime().After(cutoffTime) {
+			continue
+		}
 
-			// Apply size threshold only for truncate
-			if options.Action == "truncate" && options.ThresholdBytes != nil &&
-				info.Size() < *options.ThresholdBytes {
-				continue
+		if options.Action == "delete" {
+			if err := DeleteLogFile(file, ""); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
+			} else {
+				result.Cleaned++
 			}
-
-			// Apply days filter
-			if options.Days != nil && info.ModTime().After(cutoffTime) {
-				continue
-			}
-
-			if options.Action == "delete" {
-				if err := os.Remove(file); err != nil {
-					result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
-				} else {
-					result.Cleaned++
-				}
-			} else if options.Action == "truncate" {
-				if err := os.WriteFile(file, []byte{}, 0644); err != nil {
-					result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
-				} else {
-					result.Cleaned++
-				}
+		} else if options.Action == "truncate" {
+			if err := TruncateLogFile(file, ""); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
+			} else {
+				result.Cleaned++
 			}
 		}
 	}
 
+	if len(result.Errors) > 0 {
+		return result, fmt.Errorf("清理未完整完成，存在 %d 个文件操作错误", len(result.Errors))
+	}
 	return result, nil
 }
 

@@ -3,6 +3,7 @@ package services
 import (
 	"archive/tar"
 	"compress/gzip"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/sushazhi/fnos-logmanager/internal/config"
 	"github.com/sushazhi/fnos-logmanager/internal/types"
+	"golang.org/x/sys/unix"
 )
 
 func TestMapTarMember(t *testing.T) {
@@ -221,4 +223,238 @@ func TestPreviewAndRestoreBackup(t *testing.T) {
 			t.Fatal("expected error for archive outside backup dir")
 		}
 	})
+}
+
+
+// TestSafeRestoreTargetRejectsSymlinkParents ensures existing symlink path
+// components are rejected before a restore attempts to create or publish files.
+func TestSafeRestoreTargetRejectsSymlinkParents(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("restore paths are POSIX-oriented")
+	}
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	if err := os.MkdirAll(realDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(root, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if safeRestoreTarget(filepath.Join(linkDir, "new.log"), []string{root}) {
+		t.Fatal("restore target below a symlink parent must be rejected")
+	}
+	if !safeRestoreTarget(filepath.Join(realDir, "new.log"), []string{root}) {
+		t.Fatal("ordinary missing leaf below an allowed directory should be accepted")
+	}
+}
+
+
+// A tar end marker can be read before gzip reaches its trailer. Preview and
+// restore must therefore reject a truncated gzip stream during preflight,
+// before any destination file is created.
+func TestRestoreRejectsTruncatedGzipBeforeWriting(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("SafePath is unix-path oriented; run this on linux")
+	}
+
+	root := t.TempDir()
+	logDir := filepath.Join(root, "logs")
+	backupDir := filepath.Join(root, "backup")
+	if err := os.MkdirAll(logDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(backupDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Get()
+	oldLogDirs, oldBase := cfg.LogDirs, cfg.Backup.BaseDir
+	cfg.LogDirs, cfg.Backup.BaseDir = []string{logDir}, backupDir
+	defer func() { cfg.LogDirs, cfg.Backup.BaseDir = oldLogDirs, oldBase }()
+
+	archivePath := buildTestArchive(t, backupDir, []testMember{{
+		name: "backup-t/" + strings.TrimPrefix(logDir, "/") + "/must-not-exist.log",
+		body: "restored content",
+	}})
+	data, err := os.ReadFile(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 8 {
+		t.Fatal("test archive unexpectedly short")
+	}
+	if err := os.WriteFile(archivePath, data[:len(data)-4], 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := PreviewBackup(archivePath, 20); err == nil {
+		t.Fatal("preview must reject a truncated gzip trailer")
+	}
+	if _, err := RestoreBackup(archivePath, types.RestoreOptions{}); err == nil {
+		t.Fatal("restore must reject a truncated gzip trailer")
+	}
+	if _, err := os.Stat(filepath.Join(logDir, "must-not-exist.log")); !os.IsNotExist(err) {
+		t.Fatalf("corrupt archive must not create a destination file, stat err=%v", err)
+	}
+}
+
+func TestOpenRestoreParentRejectsSymlinkComponents(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if fd, _, err := openRestoreParent(filepath.Join(link, "escape.log"), []string{root}); err == nil {
+		_ = unix.Close(fd)
+		t.Fatal("restore parent traversal must reject symlink components")
+	}
+}
+
+func TestRestorePublicationStaysOnOpenedDirectoryAfterPathSwap(t *testing.T) {
+	root := t.TempDir()
+	logDir := filepath.Join(root, "logs")
+	outside := t.TempDir()
+	if err := os.Mkdir(logDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	fd, leaf, err := openRestoreParent(filepath.Join(logDir, "safe.log"), []string{logDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+
+	moved := filepath.Join(root, "logs-moved")
+	if err := os.Rename(logDir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, logDir); err != nil {
+		t.Fatal(err)
+	}
+
+	tmpName, tmp, err := createRestoreTemp(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tmp.WriteString("anchored"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tmp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Linkat(fd, tmpName, fd, leaf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Unlinkat(fd, tmpName, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(filepath.Join(outside, "safe.log")); !os.IsNotExist(err) {
+		t.Fatalf("path swap redirected restore outside allowed directory: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(moved, "safe.log"))
+	if err != nil || string(data) != "anchored" {
+		t.Fatalf("restore did not publish through the pinned directory descriptor: %q, %v", data, err)
+	}
+}
+
+func TestOpenBackupFileNoFollowRejectsSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(root, "outside.tar.gz")
+	link := filepath.Join(root, "backup.tar.gz")
+	if err := os.WriteFile(outside, []byte("not an archive"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if f, err := openBackupFileNoFollow(link); err == nil {
+		_ = f.Close()
+		t.Fatal("backup archive symlinks must be rejected")
+	}
+}
+
+func TestValidatedBackupUsesPrivateSnapshot(t *testing.T) {
+	root := t.TempDir()
+	archivePath := buildTestArchive(t, root, []testMember{{name: "backup-t/vol1/@appdata/app/original.log", body: "original snapshot"}})
+	tr, snapshot, err := openValidatedBackupArchive(archivePath, 1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+
+	// Replacing the source path after validation must not affect the open snapshot.
+	if err := os.WriteFile(archivePath, []byte("replaced source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hdr, err := tr.Next()
+	if err != nil { t.Fatal(err) }
+	body, err := io.ReadAll(tr)
+	if err != nil { t.Fatal(err) }
+	if hdr.Name != "backup-t/vol1/@appdata/app/original.log" || string(body) != "original snapshot" {
+		t.Fatalf("snapshot changed after source replacement: header=%q body=%q", hdr.Name, body)
+	}
+}
+
+
+func TestValidatedBackupRejectsOversizedSnapshotBeforeCopy(t *testing.T) {
+	root := t.TempDir()
+	archivePath := filepath.Join(root, "oversized.tar.gz")
+	f, err := os.Create(archivePath)
+	if err != nil { t.Fatal(err) }
+	// Sparse file keeps the test cheap while exercising the pre-copy size gate.
+	if err := f.Truncate(restoreMaxArchiveOverhead + 2); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := openValidatedBackupArchive(archivePath, 1); err == nil {
+		t.Fatal("oversized compressed input must be rejected before snapshotting")
+	}
+}
+
+
+// TestValidateBackupReaderBoundsDecompressedTrailingData prevents a small
+// compressed archive from expanding into unbounded trailing data after the
+// tar end marker.
+func TestValidateBackupReaderBoundsDecompressedTrailingData(t *testing.T) {
+	archive, err := os.CreateTemp(t.TempDir(), "gzip-trailing-*.tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(archive)
+	tarWriter := tar.NewWriter(gz)
+	if err := tarWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	chunk := []byte(strings.Repeat("x", 64*1024))
+	remaining := restoreMaxArchiveOverhead + 1
+	for remaining > 0 {
+		n := int64(len(chunk))
+		if n > remaining {
+			n = remaining
+		}
+		if _, err := gz.Write(chunk[:n]); err != nil {
+			t.Fatal(err)
+		}
+		remaining -= n
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	input, err := os.Open(archive.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	if err := validateBackupReader(input, 0); err == nil {
+		t.Fatal("validator must reject oversized decompressed trailing data")
+	}
 }

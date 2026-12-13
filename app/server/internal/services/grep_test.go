@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/sushazhi/fnos-logmanager/internal/config"
@@ -277,5 +278,70 @@ func TestGrepLogsRespectsMissingDir(t *testing.T) {
 	}
 	if len(res.Matches) != 1 {
 		t.Fatalf("命中 %d 条，期望 1", len(res.Matches))
+	}
+}
+
+
+// TestReserveGrepBytesEnforcesConcurrentBudget verifies reservations cannot
+// oversubscribe the global read budget when workers race.
+func TestReserveGrepBytesEnforcesConcurrentBudget(t *testing.T) {
+	var used atomic.Int64
+	const budget int64 = 100
+	if !reserveGrepBytes(&used, 60, budget) {
+		t.Fatal("first reservation should fit")
+	}
+	if reserveGrepBytes(&used, 50, budget) {
+		t.Fatal("reservation exceeding remaining budget must fail")
+	}
+	if got := used.Load(); got != 60 {
+		t.Fatalf("failed reservation must not change usage, got %d", got)
+	}
+	if !reserveGrepBytes(&used, 40, budget) {
+		t.Fatal("exactly filling the budget should fit")
+	}
+	if got := used.Load(); got != budget {
+		t.Fatalf("reserved bytes = %d, want %d", got, budget)
+	}
+}
+
+func TestGrepOneFileRejectsNonRegularFile(t *testing.T) {
+	dir := grepTestRoot(t)
+	withGrepLogDirs(t, dir)
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agg, interrupted := grepOneFile(context.Background(), grepCandidate{
+		path: dir, size: info.Size(), app: "test",
+	}, func(string) bool { return false }, 10, "")
+	if interrupted {
+		t.Fatal("file open failure must not be reported as a timeout")
+	}
+	if agg.stat.Skipped != "unreadable" {
+		t.Fatalf("Skipped = %q, want unreadable", agg.stat.Skipped)
+	}
+}
+
+func TestGrepOneFileRejectsSymlinkLeaf(t *testing.T) {
+	root := grepTestRoot(t)
+	outside := t.TempDir()
+	outsideFile := writeFixture(t, outside, "secret.log", "secret needle\n")
+	link := filepath.Join(root, "linked.log")
+	if err := os.Symlink(outsideFile, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	withGrepLogDirs(t, root)
+	info, err := os.Stat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agg, _ := grepOneFile(context.Background(), grepCandidate{
+		path: link, size: info.Size(), app: "test",
+	}, func(line string) bool { return strings.Contains(line, "needle") }, 10, "")
+	if agg.stat.Skipped != "unreadable" {
+		t.Fatalf("symlink candidate must be rejected, Skipped = %q", agg.stat.Skipped)
+	}
+	if len(agg.matches) != 0 {
+		t.Fatalf("symlink target must not be searched: %+v", agg.matches)
 	}
 }

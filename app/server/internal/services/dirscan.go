@@ -1,6 +1,7 @@
 package services
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -34,6 +35,7 @@ const dirScanConcurrency = 4
 
 // dirScanResult 是单个日志目录一次遍历的聚合结果。
 type dirScanResult struct {
+	Err           error
 	Exists        bool
 	LogFiles      []string
 	ArchiveFiles  []string
@@ -78,14 +80,17 @@ type dirScanCacheEntry struct {
 
 // dirScanInflight 表示一次正在进行的扫描，并发调用通过 done 等待并复用结果。
 type dirScanInflight struct {
-	done   chan struct{}
-	result *dirScanResult
+	done       chan struct{}
+	result     *dirScanResult
+	generation uint64
 }
 
 var (
 	dirScanMu      sync.Mutex
-	dirScanCache   = make(map[string]*dirScanCacheEntry)
-	dirScanRunning = make(map[string]*dirScanInflight)
+	dirScanCache      = make(map[string]*dirScanCacheEntry)
+	dirScanRunning    = make(map[string]*dirScanInflight)
+	dirScanGeneration uint64
+	dirScanWalk       = walkDirForLogs
 )
 
 // InvalidateDirScanCache 清空目录扫描缓存。
@@ -94,9 +99,8 @@ var (
 // 否则随后的 /api/dirs、/api/logs/stats 会在 TTL 内继续返回旧统计。
 func InvalidateDirScanCache() {
 	dirScanMu.Lock()
-	if len(dirScanCache) > 0 {
-		dirScanCache = make(map[string]*dirScanCacheEntry)
-	}
+	dirScanGeneration++
+	dirScanCache = make(map[string]*dirScanCacheEntry)
 	dirScanMu.Unlock()
 }
 
@@ -109,31 +113,63 @@ func ScanDirResult(dir string) *dirScanResult {
 		return &dirScanResult{}
 	}
 
-	dirScanMu.Lock()
-	if entry, ok := dirScanCache[normalized]; ok && time.Since(entry.at) < dirScanCacheTTL {
-		result := entry.result
+	for {
+		dirScanMu.Lock()
+		generation := dirScanGeneration
+		if entry, ok := dirScanCache[normalized]; ok && time.Since(entry.at) < dirScanCacheTTL {
+			result := entry.result
+			dirScanMu.Unlock()
+			return result
+		}
+		if running, ok := dirScanRunning[normalized]; ok && running.generation == generation {
+			dirScanMu.Unlock()
+			<-running.done
+
+			dirScanMu.Lock()
+			stillCurrent := generation == dirScanGeneration
+			result := running.result
+			dirScanMu.Unlock()
+			if stillCurrent {
+				return result
+			}
+			// An invalidation occurred while waiting. Retry against the new
+			// generation instead of returning a pre-invalidation snapshot.
+			continue
+		}
+
+		running := &dirScanInflight{
+			done:       make(chan struct{}),
+			generation: generation,
+		}
+		dirScanRunning[normalized] = running
 		dirScanMu.Unlock()
-		return result
-	}
-	if running, ok := dirScanRunning[normalized]; ok {
+
+		result := dirScanWalk(normalized)
+
+		dirScanMu.Lock()
+		running.result = result
+		// A scan started before invalidation must neither repopulate the cache
+		// nor remove a newer scan registered for the same path.
+		if generation == dirScanGeneration && result.Err == nil {
+			dirScanCache[normalized] = &dirScanCacheEntry{result: result, at: time.Now()}
+		}
+		if dirScanRunning[normalized] == running {
+			delete(dirScanRunning, normalized)
+		}
 		dirScanMu.Unlock()
-		<-running.done
-		return running.result
+		close(running.done)
+
+		if generation == currentDirScanGeneration() {
+			return result
+		}
+		// The scan crossed an invalidation boundary; discard its result.
 	}
-	running := &dirScanInflight{done: make(chan struct{})}
-	dirScanRunning[normalized] = running
-	dirScanMu.Unlock()
+}
 
-	result := walkDirForLogs(normalized)
-
+func currentDirScanGeneration() uint64 {
 	dirScanMu.Lock()
-	running.result = result
-	dirScanCache[normalized] = &dirScanCacheEntry{result: result, at: time.Now()}
-	delete(dirScanRunning, normalized)
-	dirScanMu.Unlock()
-	close(running.done)
-
-	return result
+	defer dirScanMu.Unlock()
+	return dirScanGeneration
 }
 
 // walkDirForLogs 遍历一个目录，一次收集日志文件、归档文件、体积与大文件数量。
@@ -145,18 +181,23 @@ func walkDirForLogs(normalizedDir string) *dirScanResult {
 	result := &dirScanResult{}
 
 	info, err := os.Stat(normalizedDir)
-	if err != nil || !info.IsDir() {
+	if os.IsNotExist(err) {
+		return result
+	}
+	if err != nil {
+		result.Err = fmt.Errorf("读取目录 %s 失败: %w", normalizedDir, err)
+		return result
+	}
+	if !info.IsDir() {
+		result.Err = fmt.Errorf("扫描路径不是目录: %s", normalizedDir)
 		return result
 	}
 	result.Exists = true
 
 	start := time.Now()
-	_ = filepath.WalkDir(normalizedDir, func(path string, d os.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(normalizedDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			if os.IsPermission(err) {
-				return nil
-			}
-			// 与 findFiles 保持一致：非权限错误终止遍历，保留已收集的部分结果。
+			// A partial result must never be presented as a complete inventory.
 			return err
 		}
 		if d.Type()&os.ModeSymlink != 0 {
@@ -169,7 +210,7 @@ func walkDirForLogs(normalizedDir string) *dirScanResult {
 			return nil
 		}
 		if len(result.LogFiles)+len(result.ArchiveFiles) >= findFilesHardCap {
-			return filepath.SkipDir
+			return fmt.Errorf("目录扫描超过安全上限 %d", findFilesHardCap)
 		}
 
 		name := d.Name()
@@ -179,12 +220,12 @@ func walkDirForLogs(normalizedDir string) *dirScanResult {
 			return nil
 		}
 
-		size := int64(0)
-		var modTime time.Time
-		if fileInfo, infoErr := d.Info(); infoErr == nil {
-			size = fileInfo.Size()
-			modTime = fileInfo.ModTime()
+		fileInfo, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
 		}
+		size := fileInfo.Size()
+		modTime := fileInfo.ModTime()
 		if result.fileMeta == nil {
 			result.fileMeta = make(map[string]dirFileMeta)
 		}
@@ -202,6 +243,15 @@ func walkDirForLogs(normalizedDir string) *dirScanResult {
 		}
 		return nil
 	})
+
+	if walkErr != nil {
+		result.Err = fmt.Errorf("扫描目录 %s 失败: %w", normalizedDir, walkErr)
+		// Discard partial entries so callers cannot accidentally act on them.
+		result.LogFiles = nil
+		result.ArchiveFiles = nil
+		result.fileMeta = nil
+		result.LogSize, result.ArchiveSize, result.LargeLogFiles = 0, 0, 0
+	}
 
 	slog.Debug("dir scan done",
 		"dir", normalizedDir,
