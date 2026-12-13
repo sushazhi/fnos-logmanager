@@ -510,6 +510,8 @@ func ServeDockerStreamWS(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("docker stream WebSocket client connected", "clientIP", clientIP)
 
+	client := &dockerStreamClient{ws: conn, cancel: make(chan struct{})}
+	defer cleanupDockerStream(client)
 	client.writeJSON(map[string]string{"type": wsTypeConnected})
 
 	cfg := DefaultWSConfig()
@@ -522,9 +524,6 @@ func ServeDockerStreamWS(w http.ResponseWriter, r *http.Request) {
 
 	heartbeatTicker := time.NewTicker(cfg.HeartbeatInterval)
 	defer heartbeatTicker.Stop()
-
-	client := &dockerStreamClient{ws: conn, cancel: make(chan struct{})}
-	defer cleanupDockerStream(client)
 
 	// Message handler goroutine
 	msgCh := make(chan []byte, 16)
