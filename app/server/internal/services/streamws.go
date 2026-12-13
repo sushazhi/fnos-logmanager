@@ -499,6 +499,15 @@ func (c *dockerStreamClient) writeJSON(v interface{}) error {
 	return c.ws.WriteJSON(v)
 }
 
+func (c *dockerStreamClient) writeJSONForGeneration(generation uint64, v interface{}) error {
+	c.processMu.Lock()
+	defer c.processMu.Unlock()
+	if c.processGeneration != generation {
+		return nil
+	}
+	return c.writeJSON(v)
+}
+
 func (c *dockerStreamClient) writeMessage(messageType int, data []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -662,7 +671,7 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 				n, err := stdout.Read(buf)
 				if n > 0 {
 					content := utils.FilterSensitiveInfo(string(buf[:n]))
-					client.writeJSON(map[string]interface{}{
+					client.writeJSONForGeneration(generation, map[string]interface{}{
 						"type":    wsTypeData,
 						"content": content,
 					})
@@ -680,7 +689,7 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 				n, err := stderr.Read(buf)
 				if n > 0 {
 					content := utils.FilterSensitiveInfo(string(buf[:n]))
-					client.writeJSON(map[string]interface{}{
+					client.writeJSONForGeneration(generation, map[string]interface{}{
 						"type":    wsTypeData,
 						"content": content,
 					})
@@ -704,7 +713,7 @@ func handleDockerStreamMessage(conn *websocket.Conn, msg []byte, client *dockerS
 			}
 			client.processMu.Unlock()
 			if current && waitErr != nil {
-				client.writeJSON(map[string]interface{}{
+				client.writeJSONForGeneration(generation, map[string]interface{}{
 					"type":    wsTypeError,
 					"message": "Docker process exited",
 				})
