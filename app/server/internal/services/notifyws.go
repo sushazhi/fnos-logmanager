@@ -16,8 +16,11 @@ import (
 type NotifyClient struct {
 	hub           *NotifyHub
 	ws            *websocket.Conn
-	subscriptions map[string]bool // "monitor", "history", "rules"
-	send          chan []byte
+	subscriptions   map[string]bool // "monitor", "history", "rules"
+	subscriptionMu  sync.RWMutex
+	send            chan []byte
+	sendMu          sync.Mutex
+	sendClosed      bool
 	clientIP      string
 }
 
@@ -181,6 +184,39 @@ func (h *NotifyHub) pushInitialState(client *NotifyClient) {
 	}
 }
 
+func (c *NotifyClient) setSubscription(channel string, enabled bool) {
+	c.subscriptionMu.Lock()
+	defer c.subscriptionMu.Unlock()
+	if enabled { c.subscriptions[channel] = true } else { delete(c.subscriptions, channel) }
+}
+
+func (c *NotifyClient) subscribed(channel string) bool {
+	c.subscriptionMu.RLock()
+	defer c.subscriptionMu.RUnlock()
+	return c.subscriptions[channel]
+}
+
+func (c *NotifyClient) subscriptionSnapshot() []string {
+	c.subscriptionMu.RLock()
+	defer c.subscriptionMu.RUnlock()
+	out := make([]string, 0, len(c.subscriptions))
+	for channel := range c.subscriptions { out = append(out, channel) }
+	return out
+}
+
+func (c *NotifyClient) queueMessage(msg []byte) {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	if c.sendClosed { return }
+	select { case c.send <- msg: default: }
+}
+
+func (c *NotifyClient) closeSend() {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	if !c.sendClosed { c.sendClosed = true; close(c.send) }
+}
+
 // readPump reads messages from the WebSocket connection.
 func (c *NotifyClient) readPump() {
 	defer func() {
@@ -216,12 +252,12 @@ func (c *NotifyClient) readPump() {
 		case "subscribe":
 			for _, ch := range msg.Channels {
 				if ch == "monitor" || ch == "history" || ch == "rules" {
-					c.subscriptions[ch] = true
+					c.setSubscription(ch, true)
 				}
 			}
 		case "unsubscribe":
 			for _, ch := range msg.Channels {
-				delete(c.subscriptions, ch)
+				c.setSubscription(ch, false)
 			}
 		case "ping":
 			c.sendJSON(map[string]string{"type": "pong"})
@@ -263,11 +299,7 @@ func (c *NotifyClient) sendJSON(data interface{}) {
 	if err != nil {
 		return
 	}
-	select {
-	case c.send <- msg:
-	default:
-		// Client send buffer full, drop message
-	}
+	c.queueMessage(msg)
 }
 
 // register adds a client to the hub.
@@ -283,7 +315,7 @@ func (h *NotifyHub) unregister(c *NotifyClient) {
 	defer h.mu.Unlock()
 	if _, ok := h.clients[c.ws]; ok {
 		delete(h.clients, c.ws)
-		close(c.send)
+		c.closeSend()
 		slog.Info("notify WebSocket client disconnected", "clientIP", c.clientIP)
 	}
 }
@@ -304,13 +336,7 @@ func (h *NotifyHub) Broadcast(channel string, data interface{}) {
 	defer h.mu.RUnlock()
 
 	for _, client := range h.clients {
-		if client.subscriptions[channel] {
-			select {
-			case client.send <- msg:
-			default:
-				// Client buffer full, skip
-			}
-		}
+		if client.subscribed(channel) { client.queueMessage(msg) }
 	}
 }
 
@@ -325,10 +351,7 @@ func (h *NotifyHub) BroadcastToAll(data interface{}) {
 	defer h.mu.RUnlock()
 
 	for _, client := range h.clients {
-		select {
-		case client.send <- msg:
-		default:
-		}
+		client.queueMessage(msg)
 	}
 }
 
@@ -340,7 +363,7 @@ func (h *NotifyHub) CloseAll() {
 	for _, client := range h.clients {
 		client.ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1001, "Server shutting down"))
 		client.ws.Close()
-		close(client.send)
+		client.closeSend()
 	}
 	h.clients = make(map[*websocket.Conn]*NotifyClient)
 }
@@ -352,9 +375,7 @@ func (h *NotifyHub) GetNotifyHubStats() map[string]interface{} {
 
 	subCounts := map[string]int{"monitor": 0, "history": 0, "rules": 0}
 	for _, client := range h.clients {
-		for ch := range client.subscriptions {
-			subCounts[ch]++
-		}
+		for _, ch := range client.subscriptionSnapshot() { subCounts[ch]++ }
 	}
 
 	return map[string]interface{}{
