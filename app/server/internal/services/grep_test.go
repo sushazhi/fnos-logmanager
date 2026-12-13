@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/sushazhi/fnos-logmanager/internal/config"
@@ -277,5 +278,28 @@ func TestGrepLogsRespectsMissingDir(t *testing.T) {
 	}
 	if len(res.Matches) != 1 {
 		t.Fatalf("命中 %d 条，期望 1", len(res.Matches))
+	}
+}
+
+
+// TestReserveGrepBytesEnforcesConcurrentBudget verifies reservations cannot
+// oversubscribe the global read budget when workers race.
+func TestReserveGrepBytesEnforcesConcurrentBudget(t *testing.T) {
+	var used atomic.Int64
+	const budget int64 = 100
+	if !reserveGrepBytes(&used, 60, budget) {
+		t.Fatal("first reservation should fit")
+	}
+	if reserveGrepBytes(&used, 50, budget) {
+		t.Fatal("reservation exceeding remaining budget must fail")
+	}
+	if got := used.Load(); got != 60 {
+		t.Fatalf("failed reservation must not change usage, got %d", got)
+	}
+	if !reserveGrepBytes(&used, 40, budget) {
+		t.Fatal("exactly filling the budget should fit")
+	}
+	if got := used.Load(); got != budget {
+		t.Fatalf("reserved bytes = %d, want %d", got, budget)
 	}
 }
