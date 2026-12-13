@@ -1009,19 +1009,18 @@ func CleanUninstalledLogs() (types.CleanLogResult, error) {
 	}
 
 	for _, file := range filesToTrash {
-			appName := extractAppNameFromPath(file)
-			if appName == "" || installedSet[strings.ToLower(appName)] || reservedAppDirs[appName] {
-				continue
-			}
-			// Recycle bin instead of hard delete, so every moved file stays
-			// restorable via the same manifest mechanism as the manual
-			// leftover clean.
-			trashDir := recycleDirForPath(file, defaultRecycleUID)
-			if err := moveToTrash(file, trashDir, file); err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
-			} else {
-				result.Cleaned++
-			}
+		appName := extractAppNameFromPath(file)
+		if appName == "" || installedSet[strings.ToLower(appName)] || reservedAppDirs[appName] {
+			continue
+		}
+		// Recycle bin instead of hard delete, so every moved file stays
+		// restorable via the same manifest mechanism as the manual
+		// leftover clean.
+		trashDir := recycleDirForPath(file, defaultRecycleUID)
+		if err := moveToTrash(file, trashDir, file); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", file, err.Error()))
+		} else {
+			result.Cleaned++
 		}
 	}
 
