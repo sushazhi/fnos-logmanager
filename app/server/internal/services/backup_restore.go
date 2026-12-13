@@ -106,9 +106,9 @@ func safeRestoreTarget(target string, allowedDirs []string) bool {
 // tar.Reader may stop at the end-of-archive blocks before gzip.Reader reaches its
 // trailer, so draining the gzip stream is required to verify CRC and size fields.
 func validateBackupArchive(safePath string, maxBytes int64) error {
-	f, err := os.Open(safePath)
+	f, err := openBackupFileNoFollow(safePath)
 	if err != nil {
-		return fmt.Errorf("打开备份文件失败: %w", err)
+		return fmt.Errorf("安全打开备份文件失败: %w", err)
 	}
 	defer f.Close()
 
@@ -153,9 +153,9 @@ func validateBackupArchive(safePath string, maxBytes int64) error {
 }
 
 func openBackupArchive(safePath string) (*tar.Reader, *os.File, error) {
-	f, err := os.Open(safePath)
+	f, err := openBackupFileNoFollow(safePath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("打开备份文件失败: %w", err)
+		return nil, nil, fmt.Errorf("安全打开备份文件失败: %w", err)
 	}
 	gz, err := gzip.NewReader(f)
 	if err != nil {
@@ -427,6 +427,19 @@ func openRestoreDir(path string, create bool) (int, error) {
 		fd = next
 	}
 	return fd, nil
+}
+
+func openBackupFileNoFollow(path string) (*os.File, error) {
+	parentFD, err := openRestoreDir(filepath.Dir(filepath.Clean(path)), false)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(parentFD)
+	fd, err := unix.Openat(parentFD, filepath.Base(path), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), path), nil
 }
 
 func openRestoreParent(target string, allowedDirs []string) (int, string, error) {
